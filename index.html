@@ -1,0 +1,2731 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8" />
+
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Group D · Image Mosaicking Pipeline</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com/" />
+    <link rel="preconnect" href="https://fonts.gstatic.com/" crossorigin="" />
+    <style>
+      :root {
+        --bg: #eee9df;
+        --card-bg: #f8f6f0;
+        --canvas-bg: #f4efe4;
+        --border: #191c21;
+        --border-light: #cfc8b8;
+        --text: #191c21;
+        --text-muted: #6b675e;
+        --accent-yellow: #f1b83c;
+        --accent-blue: #2563eb;
+        --accent-green: #059669;
+        --accent-red: #dc2626;
+        --tag-bg: #e5ded0;
+      }
+
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+
+      body {
+        background-color: var(--bg);
+        color: var(--text);
+        font-family:
+          "Plus Jakarta Sans",
+          -apple-system,
+          BlinkMacSystemFont,
+          sans-serif;
+        padding: 28px 48px 48px 48px;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        user-select: none;
+      }
+
+      .mono {
+        font-family: "Fira Code", monospace;
+      }
+
+      /* Header Bar */
+      .top-bar {
+        width: 100%;
+        max-width: 1480px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 24px;
+      }
+
+      .header-left {
+        display: flex;
+        align-items: baseline;
+        gap: 18px;
+      }
+
+      .group-title {
+        font-size: 38px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+        color: var(--text);
+      }
+
+      .sub-title {
+        font-size: 20px;
+        font-weight: 700;
+        color: var(--text-muted);
+      }
+
+      .header-right {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+      }
+
+      /* Team Members Badge */
+      .team-badge {
+        border: 2px solid var(--border);
+        border-radius: 9999px;
+        background: #ffffff;
+        padding: 8px 22px;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-size: 14.5px;
+        font-weight: 600;
+        color: var(--text);
+        box-shadow: 0 2px 4px rgba(25, 28, 33, 0.04);
+      }
+
+      .team-label {
+        font-weight: 800;
+        font-size: 13px;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--text-muted);
+      }
+
+      /* Main Container Card */
+      .main-card {
+        width: 100%;
+        max-width: 1480px;
+        background: var(--card-bg);
+        border: 2.5px solid var(--border);
+        border-radius: 16px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 6px 0 rgba(25, 28, 33, 0.06);
+      }
+
+      .card-body {
+        display: flex;
+        min-height: 680px;
+        border-bottom: 2.5px solid var(--border);
+      }
+
+      /* Left Sidebar */
+      .sidebar {
+        width: 350px;
+        min-width: 350px;
+        border-right: 2.5px solid var(--border);
+        padding: 32px 26px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+        background: var(--card-bg);
+      }
+
+      .sidebar-top {
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+      }
+
+      .main-title {
+        font-size: 28px;
+        font-weight: 800;
+        line-height: 1.2;
+        color: var(--text);
+      }
+
+      /* Auto/Manual Toggle */
+      .mode-toggle {
+        border: 1.5px solid var(--border);
+        border-radius: 9999px;
+        display: inline-flex;
+        padding: 3px;
+        background: #e4ded0;
+        width: fit-content;
+      }
+
+      .mode-btn {
+        border: none;
+        background: transparent;
+        padding: 6px 16px;
+        border-radius: 9999px;
+        font-size: 13.5px;
+        font-weight: 700;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--text-muted);
+        transition: all 0.15s ease;
+      }
+
+      .mode-btn.active {
+        background: var(--border);
+        color: #fff;
+      }
+
+      /* Dataset Selector Tabs */
+      .dataset-box {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .dataset-label {
+        font-size: 12.5px;
+        font-weight: 800;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+      }
+
+      .dataset-tabs {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        background: #e5ded0;
+        padding: 5px;
+        border-radius: 10px;
+        border: 1.5px solid var(--border);
+      }
+
+      .dataset-tab {
+        padding: 8px 4px;
+        border: none;
+        background: transparent;
+        font-size: 12.5px;
+        font-weight: 700;
+        line-height: 1.35;
+        border-radius: 8px;
+        cursor: pointer;
+        color: var(--text-muted);
+        text-align: center;
+        transition: all 0.15s ease;
+      }
+
+      .dataset-tab.active {
+        background: #fff;
+        color: var(--text);
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+      }
+
+      /* Step buttons list */
+      .step-list {
+        display: flex;
+        flex-direction: column;
+        gap: 9px;
+      }
+
+      .step-btn {
+        width: 100%;
+        border: 1.5px solid var(--border-light);
+        background: rgba(235, 229, 218, 0.45);
+        border-radius: 9999px;
+        padding: 11px 18px;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        cursor: pointer;
+        font-size: 15.5px;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-align: left;
+        transition: all 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+      }
+
+      .step-btn:hover {
+        border-color: #8c8678;
+        color: var(--text);
+      }
+
+      .step-btn.active {
+        border: 2px solid var(--border);
+        background: #ffffff;
+        color: var(--text);
+        font-weight: 800;
+        box-shadow: 0 3px 6px rgba(0, 0, 0, 0.06);
+        transform: translateX(4px);
+      }
+
+      .step-num {
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background: #cfc8b8;
+        color: #fff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 13px;
+        font-weight: 800;
+        flex-shrink: 0;
+      }
+
+      .step-btn.active .step-num {
+        background: var(--border);
+        color: #fff;
+      }
+
+      /* Right Main Canvas Area */
+      .content-area {
+        flex: 1;
+        padding: 34px 44px 28px 44px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        background: var(--canvas-bg);
+        position: relative;
+      }
+
+      .prompt-box {
+        margin-bottom: 20px;
+      }
+
+      .prompt-heading {
+        font-size: 22px;
+        font-weight: 800;
+        color: var(--text);
+        line-height: 1.35;
+        margin-bottom: 6px;
+      }
+
+      .prompt-sub {
+        font-size: 16px;
+        color: var(--text-muted);
+        font-weight: 600;
+        line-height: 1.45;
+      }
+
+      /* SVG Interactive Visual Stage */
+      .stage-wrapper {
+        flex: 1;
+        min-height: 440px;
+        width: 100%;
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      #stageSvg {
+        width: 100%;
+        height: 100%;
+        min-height: 430px;
+      }
+
+      /* Tag Bar below stage */
+      .tag-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+        margin-top: 22px;
+      }
+
+      .tag-item {
+        border: 1.5px solid var(--border);
+        border-radius: 9px;
+        padding: 8px 16px;
+        font-size: 13.5px;
+        font-weight: 700;
+        background: #ffffff;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+      }
+
+      .tag-item .tag-val {
+        font-weight: 800;
+        color: var(--accent-blue);
+      }
+
+      /* Bottom Technical Analysis Banner */
+      .card-footer {
+        padding: 24px 44px;
+        display: flex;
+        align-items: flex-start;
+        gap: 16px;
+        background: var(--card-bg);
+      }
+
+      .takeaway-badge {
+        border: 1.5px solid var(--border);
+        background: #191c21;
+        color: #ffffff;
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        padding: 4px 10px;
+        border-radius: 6px;
+        white-space: nowrap;
+        margin-top: 2px;
+      }
+
+      .big-idea-text {
+        font-size: 15.5px;
+        line-height: 1.65;
+        color: var(--text);
+      }
+
+      .big-idea-text code {
+        background: #eae3d2;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+
+      /* Smooth SVG transitions */
+      .transition-smooth {
+        transition: all 0.5s cubic-bezier(0.16, 1, 0.3, 1);
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Top Header Bar -->
+    <header class="top-bar">
+      <div class="header-left">
+        <h1 class="group-title">Group D</h1>
+        <span class="sub-title">Image Mosaicking Pipeline</span>
+      </div>
+
+      <div class="header-right">
+        <!-- Team Members Pill -->
+        <div class="team-badge mono">
+          <span class="team-label">Member:</span>
+          <span>Jessie Wang</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Card -->
+    <main class="main-card">
+      <div class="card-body">
+        <!-- Left Sidebar -->
+        <aside class="sidebar">
+          <div class="sidebar-top">
+            <h2 class="main-title">Image Mosaicking</h2>
+
+            <!-- Mode Toggle -->
+            <div class="mode-toggle">
+              <button
+                class="mode-btn"
+                id="autoModeBtn"
+                onclick="toggleAutoMode()"
+              >
+                <span>▶ Auto</span>
+              </button>
+              <button
+                class="mode-btn active"
+                id="manualModeBtn"
+                onclick="setManualMode()"
+              >
+                <span>✎ Manual</span>
+              </button>
+            </div>
+
+            <!-- Dataset Filter Selector -->
+            <div class="dataset-box">
+              <div class="dataset-label mono">Active Dataset &amp; Scene</div>
+              <div class="dataset-tabs mono">
+                <button
+                  class="dataset-tab"
+                  onclick="switchDataset(1)"
+                  id="dTab1"
+                >
+                  Data 1<br />(2 images)
+                </button>
+                <button
+                  class="dataset-tab"
+                  onclick="switchDataset(2)"
+                  id="dTab2"
+                >
+                  Data 2<br />(3 images)
+                </button>
+                <button
+                  class="dataset-tab active"
+                  onclick="switchDataset(3)"
+                  id="dTab3"
+                >
+                  Data 3<br />(Video)
+                </button>
+              </div>
+            </div>
+
+            <!-- Step Buttons -->
+            <div class="step-list">
+              <button
+                class="step-btn active"
+                onclick="goToStep(0)"
+                id="stepBtn0"
+              >
+                <span class="step-num mono">1</span>
+                <span id="btnText0">Temporal Sampling (60 frames)</span>
+              </button>
+              <button class="step-btn" onclick="goToStep(1)" id="stepBtn1">
+                <span class="step-num mono">2</span>
+                <span id="btnText1">Keyframe Overlap (15 frames)</span>
+              </button>
+              <button class="step-btn" onclick="goToStep(2)" id="stepBtn2">
+                <span class="step-num mono">3</span>
+                <span id="btnText2">Chain Drift &amp; Homography</span>
+              </button>
+              <button class="step-btn" onclick="goToStep(3)" id="stepBtn3">
+                <span class="step-num mono">4</span>
+                <span id="btnText3">12k px Canvas Guard</span>
+              </button>
+              <button class="step-btn" onclick="goToStep(4)" id="stepBtn4">
+                <span class="step-num mono">5</span>
+                <span id="btnText4">Planar Arc ('Smile') Result</span>
+              </button>
+              <button class="step-btn" onclick="goToStep(5)" id="stepBtn5">
+                <span class="step-num mono">6</span>
+                <span id="btnText5">Benchmark vs cv2 SCANS</span>
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Main Content Canvas -->
+        <section class="content-area">
+          <div class="prompt-box">
+            <h3 class="prompt-heading" id="promptQuestion">
+              Step 1: Frame Extraction &amp; Temporal Striding
+              (stitcher_pipeline.py)
+            </h3>
+            <p class="prompt-sub" id="promptInstruction">
+              data_3.MP4 contains 708 frames (1280×720, 30fps). Frame step = 708
+              // 60 = 11, sampling 60 candidates.
+            </p>
+          </div>
+
+          <!-- SVG Interactive Visual Stage -->
+          <div class="stage-wrapper">
+            <svg
+              id="stageSvg"
+              viewBox="0 0 980 430"
+              preserveAspectRatio="xMidYMid meet"
+            >
+              <defs>
+                <filter id="shadow" x="-5%" y="-5%" width="115%" height="115%">
+                  <fedropshadow
+                    dx="3"
+                    dy="4"
+                    stdDeviation="3"
+                    flood-color="#191c21"
+                    flood-opacity="0.10"
+                  ></fedropshadow>
+                </filter>
+                <!-- Grid pattern -->
+                <pattern
+                  id="dotPattern"
+                  x="0"
+                  y="0"
+                  width="24"
+                  height="24"
+                  patternUnits="userSpaceOnUse"
+                >
+                  <circle cx="2" cy="2" r="1.2" fill="#d9d2c2"></circle>
+                </pattern>
+                <!-- Linear feathering gradient -->
+                <lineargradient id="seamGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                  <stop
+                    offset="0%"
+                    stop-color="#10b981"
+                    stop-opacity="0.0"
+                  ></stop>
+                  <stop
+                    offset="50%"
+                    stop-color="#10b981"
+                    stop-opacity="0.45"
+                  ></stop>
+                  <stop
+                    offset="100%"
+                    stop-color="#10b981"
+                    stop-opacity="0.0"
+                  ></stop>
+                </lineargradient>
+              </defs>
+
+              <!-- Background subtle pattern -->
+              <rect
+                width="980"
+                height="430"
+                fill="url(#dotPattern)"
+                opacity="0.6"
+              ></rect>
+
+              <!-- Canvas Floor -->
+              <g id="canvasFloor">
+                <rect
+                  x="35"
+                  y="25"
+                  width="910"
+                  height="370"
+                  rx="14"
+                  fill="#f8f6f1"
+                  stroke="#cfc8b8"
+                  stroke-width="2"
+                  stroke-dasharray="6,6"
+                ></rect>
+                <text
+                  id="canvasFloorLabel"
+                  x="55"
+                  y="55"
+                  font-family="'Fira Code', monospace"
+                  font-size="12"
+                  fill="#8e897e"
+                  font-weight="600"
+                >
+                  MOSAIC CANVAS CONTAINER [1600 × 1200 / EXPANDED BOUNDS]
+                </text>
+              </g>
+
+              <!-- DATASET 1 CONTAINER: 2 Images (Drone on wall) -->
+              <g id="ds1Scene" class="transition-smooth" style="display: none">
+                <!-- Image 1 Frame (Anchor Reference) -->
+                <g
+                  id="ds1Img1"
+                  class="transition-smooth"
+                  transform="translate(110, 75)"
+                >
+                  <rect
+                    width="320"
+                    height="235"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#191c21"
+                    stroke-width="2"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="16"
+                    y="16"
+                    width="288"
+                    height="203"
+                    rx="6"
+                    fill="#e9e4d7"
+                  ></rect>
+                  <line
+                    x1="16"
+                    y1="70"
+                    x2="304"
+                    y2="70"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <line
+                    x1="16"
+                    y1="125"
+                    x2="304"
+                    y2="125"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <line
+                    x1="16"
+                    y1="180"
+                    x2="304"
+                    y2="180"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <!-- Red Coke Can on Floor -->
+                  <rect
+                    x="35"
+                    y="165"
+                    width="16"
+                    height="26"
+                    rx="3"
+                    fill="#ef4444"
+                    stroke="#191c21"
+                    stroke-width="1.5"
+                  ></rect>
+                  <!-- Drone in Image 1 -->
+                  <g transform="translate(170, 125)">
+                    <line
+                      x1="-50"
+                      y1="-32"
+                      x2="50"
+                      y2="32"
+                      stroke="#716e66"
+                      stroke-width="3.5"
+                    ></line>
+                    <line
+                      x1="50"
+                      y1="-32"
+                      x2="-50"
+                      y2="32"
+                      stroke="#716e66"
+                      stroke-width="3.5"
+                    ></line>
+                    <ellipse
+                      cx="-50"
+                      cy="-32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="50"
+                      cy="32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="50"
+                      cy="-32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="-50"
+                      cy="32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <rect
+                      x="-26"
+                      y="-20"
+                      width="52"
+                      height="40"
+                      rx="8"
+                      fill="#f1b83c"
+                      stroke="#191c21"
+                      stroke-width="2"
+                    ></rect>
+                    <circle cx="0" cy="0" r="7" fill="#191c21"></circle>
+                    <text
+                      x="-19"
+                      y="5"
+                      font-family="'Plus Jakarta Sans', sans-serif"
+                      font-size="10"
+                      font-weight="800"
+                      fill="#ffffff"
+                    >
+                      DRONE
+                    </text>
+                  </g>
+                  <rect
+                    x="14"
+                    y="14"
+                    width="125"
+                    height="24"
+                    rx="5"
+                    fill="#191c21"
+                  ></rect>
+                  <text
+                    x="22"
+                    y="30"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#ffffff"
+                    font-weight="700"
+                  >
+                    IMG_7898 (REF)
+                  </text>
+                </g>
+
+                <!-- Image 2 Frame (Right Target) -->
+                <g
+                  id="ds1Img2"
+                  class="transition-smooth"
+                  transform="translate(540, 75)"
+                >
+                  <rect
+                    width="320"
+                    height="235"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#191c21"
+                    stroke-width="2"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="16"
+                    y="16"
+                    width="288"
+                    height="203"
+                    rx="6"
+                    fill="#e9e4d7"
+                  ></rect>
+                  <line
+                    x1="16"
+                    y1="70"
+                    x2="304"
+                    y2="70"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <line
+                    x1="16"
+                    y1="125"
+                    x2="304"
+                    y2="125"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <line
+                    x1="16"
+                    y1="180"
+                    x2="304"
+                    y2="180"
+                    stroke="#d5cebe"
+                    stroke-width="1.8"
+                  ></line>
+                  <!-- Door frame on far right -->
+                  <rect
+                    x="245"
+                    y="30"
+                    width="45"
+                    height="185"
+                    fill="#cfc8b8"
+                    stroke="#191c21"
+                    stroke-width="1.5"
+                  ></rect>
+                  <!-- Drone in Image 2 shifted left -->
+                  <g transform="translate(85, 125)">
+                    <line
+                      x1="-50"
+                      y1="-32"
+                      x2="50"
+                      y2="32"
+                      stroke="#716e66"
+                      stroke-width="3.5"
+                    ></line>
+                    <line
+                      x1="50"
+                      y1="-32"
+                      x2="-50"
+                      y2="32"
+                      stroke="#716e66"
+                      stroke-width="3.5"
+                    ></line>
+                    <ellipse
+                      cx="-50"
+                      cy="-32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="50"
+                      cy="32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="50"
+                      cy="-32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <ellipse
+                      cx="-50"
+                      cy="32"
+                      rx="16"
+                      ry="5.5"
+                      fill="#191c21"
+                    ></ellipse>
+                    <rect
+                      x="-26"
+                      y="-20"
+                      width="52"
+                      height="40"
+                      rx="8"
+                      fill="#f1b83c"
+                      stroke="#191c21"
+                      stroke-width="2"
+                    ></rect>
+                    <circle cx="0" cy="0" r="7" fill="#191c21"></circle>
+                    <text
+                      x="-19"
+                      y="5"
+                      font-family="'Plus Jakarta Sans', sans-serif"
+                      font-size="10"
+                      font-weight="800"
+                      fill="#ffffff"
+                    >
+                      DRONE
+                    </text>
+                  </g>
+                  <rect
+                    x="14"
+                    y="14"
+                    width="125"
+                    height="24"
+                    rx="5"
+                    fill="#191c21"
+                  ></rect>
+                  <text
+                    x="22"
+                    y="30"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#ffffff"
+                    font-weight="700"
+                  >
+                    IMG_7899 (YAW)
+                  </text>
+                </g>
+              </g>
+
+              <!-- DATASET 2 CONTAINER: 3 Portrait Images (City Square: Trees, Glass Building, Lawn) -->
+              <g id="ds2Scene" class="transition-smooth" style="display: none">
+                <!-- Left: IMG_7984 (Trees, Lawn edge) -->
+                <g
+                  id="ds2Img1"
+                  class="transition-smooth"
+                  transform="translate(70, 65)"
+                >
+                  <rect
+                    width="240"
+                    height="290"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#191c21"
+                    stroke-width="2"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="12"
+                    y="12"
+                    width="216"
+                    height="266"
+                    rx="6"
+                    fill="#d9ecf2"
+                  ></rect>
+                  <!-- Trees and lawn -->
+                  <rect
+                    x="12"
+                    y="180"
+                    width="216"
+                    height="98"
+                    fill="#86efac"
+                  ></rect>
+                  <circle
+                    cx="80"
+                    cy="140"
+                    r="45"
+                    fill="#22c55e"
+                    stroke="#15803d"
+                    stroke-width="2"
+                  ></circle>
+                  <rect
+                    x="74"
+                    y="175"
+                    width="12"
+                    height="35"
+                    fill="#78350f"
+                  ></rect>
+                  <circle
+                    cx="160"
+                    cy="155"
+                    r="35"
+                    fill="#16a34a"
+                    stroke="#15803d"
+                    stroke-width="2"
+                  ></circle>
+                  <!-- Label -->
+                  <rect
+                    x="14"
+                    y="14"
+                    width="130"
+                    height="24"
+                    rx="5"
+                    fill="#191c21"
+                  ></rect>
+                  <text
+                    x="22"
+                    y="30"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#ffffff"
+                    font-weight="700"
+                  >
+                    IMG_7984 (LEFT)
+                  </text>
+                </g>
+
+                <!-- Center Anchor: IMG_7985 (Glass Building + Lawn) -->
+                <g
+                  id="ds2Img2"
+                  class="transition-smooth"
+                  transform="translate(365, 65)"
+                >
+                  <rect
+                    width="240"
+                    height="290"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#2563eb"
+                    stroke-width="2.5"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="12"
+                    y="12"
+                    width="216"
+                    height="266"
+                    rx="6"
+                    fill="#d9ecf2"
+                  ></rect>
+                  <!-- Glass Building in Center -->
+                  <rect
+                    x="40"
+                    y="45"
+                    width="140"
+                    height="155"
+                    fill="#93c5fd"
+                    stroke="#1e40af"
+                    stroke-width="2"
+                  ></rect>
+                  <!-- Window Grids -->
+                  <line
+                    x1="75"
+                    y1="45"
+                    x2="75"
+                    y2="200"
+                    stroke="#60a5fa"
+                    stroke-width="1.5"
+                  ></line>
+                  <line
+                    x1="110"
+                    y1="45"
+                    x2="110"
+                    y2="200"
+                    stroke="#60a5fa"
+                    stroke-width="1.5"
+                  ></line>
+                  <line
+                    x1="145"
+                    y1="45"
+                    x2="145"
+                    y2="200"
+                    stroke="#60a5fa"
+                    stroke-width="1.5"
+                  ></line>
+                  <line
+                    x1="40"
+                    y1="90"
+                    x2="180"
+                    y2="90"
+                    stroke="#60a5fa"
+                    stroke-width="1.5"
+                  ></line>
+                  <line
+                    x1="40"
+                    y1="140"
+                    x2="180"
+                    y2="140"
+                    stroke="#60a5fa"
+                    stroke-width="1.5"
+                  ></line>
+                  <!-- Lawn and Paving -->
+                  <rect
+                    x="12"
+                    y="195"
+                    width="216"
+                    height="83"
+                    fill="#86efac"
+                  ></rect>
+                  <rect
+                    x="30"
+                    y="240"
+                    width="180"
+                    height="25"
+                    fill="#cbd5e1"
+                    stroke="#64748b"
+                    stroke-width="1.5"
+                  ></rect>
+                  <!-- Center Anchor Badge -->
+                  <rect
+                    x="14"
+                    y="14"
+                    width="150"
+                    height="24"
+                    rx="5"
+                    fill="#2563eb"
+                  ></rect>
+                  <text
+                    x="22"
+                    y="30"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#ffffff"
+                    font-weight="700"
+                  >
+                    IMG_7985 (ANCHOR)
+                  </text>
+                </g>
+
+                <!-- Right: IMG_7986 (Glass Building right wing, planter) -->
+                <g
+                  id="ds2Img3"
+                  class="transition-smooth"
+                  transform="translate(660, 65)"
+                >
+                  <rect
+                    width="240"
+                    height="290"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#191c21"
+                    stroke-width="2"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="12"
+                    y="12"
+                    width="216"
+                    height="266"
+                    rx="6"
+                    fill="#d9ecf2"
+                  ></rect>
+                  <!-- Glass building side & planter -->
+                  <rect
+                    x="20"
+                    y="45"
+                    width="110"
+                    height="165"
+                    fill="#93c5fd"
+                    stroke="#1e40af"
+                    stroke-width="2"
+                  ></rect>
+                  <rect
+                    x="12"
+                    y="200"
+                    width="216"
+                    height="78"
+                    fill="#86efac"
+                  ></rect>
+                  <rect
+                    x="140"
+                    y="220"
+                    width="65"
+                    height="40"
+                    fill="#94a3b8"
+                    stroke="#475569"
+                    stroke-width="2"
+                  ></rect>
+                  <!-- Planter foliage -->
+                  <circle cx="172" cy="215" r="22" fill="#15803d"></circle>
+                  <!-- Label -->
+                  <rect
+                    x="14"
+                    y="14"
+                    width="135"
+                    height="24"
+                    rx="5"
+                    fill="#191c21"
+                  ></rect>
+                  <text
+                    x="22"
+                    y="30"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#ffffff"
+                    font-weight="700"
+                  >
+                    IMG_7986 (RIGHT)
+                  </text>
+                </g>
+              </g>
+
+              <!-- DATASET 3 CONTAINER: Video Sweeping Stream (Lab 360° Rotational Pan) -->
+              <g
+                id="ds3Scene"
+                class="transition-smooth"
+                style="display: inline"
+              >
+                <!-- 360 Video Arc Filmstrip representation -->
+                <g id="ds3Filmstrip" transform="translate(60, 85)">
+                  <!-- Arc Track representing 360 degree pan -->
+                  <path
+                    d="M 40,240 Q 430,70 820,240"
+                    fill="none"
+                    stroke="#cfc8b8"
+                    stroke-width="3"
+                    stroke-dasharray="6,6"
+                  ></path>
+                  <text
+                    x="430"
+                    y="70"
+                    text-anchor="middle"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#dc2626"
+                    font-weight="700"
+                  >
+                    ROTATIONAL HORIZON CURVATURE ARC ("SMILE" EFFECT)
+                  </text>
+
+                  <!-- Keyframe 1: Shutter door -->
+                  <g transform="translate(40, 180) rotate(-16)">
+                    <rect
+                      width="110"
+                      height="85"
+                      rx="6"
+                      fill="#ffffff"
+                      stroke="#191c21"
+                      stroke-width="2"
+                      filter="url(#shadow)"
+                    ></rect>
+                    <rect
+                      x="6"
+                      y="6"
+                      width="98"
+                      height="73"
+                      fill="#cbd5e1"
+                    ></rect>
+                    <line
+                      x1="6"
+                      y1="25"
+                      x2="104"
+                      y2="25"
+                      stroke="#94a3b8"
+                      stroke-width="1.5"
+                    ></line>
+                    <line
+                      x1="6"
+                      y1="45"
+                      x2="104"
+                      y2="45"
+                      stroke="#94a3b8"
+                      stroke-width="1.5"
+                    ></line>
+                    <text
+                      x="12"
+                      y="20"
+                      font-family="'Fira Code', monospace"
+                      font-size="9"
+                      font-weight="700"
+                      fill="#191c21"
+                    >
+                      KF 0 (Shutter)
+                    </text>
+                  </g>
+
+                  <!-- Keyframe 4: Mannequin & board -->
+                  <g transform="translate(195, 125) rotate(-8)">
+                    <rect
+                      width="110"
+                      height="85"
+                      rx="6"
+                      fill="#ffffff"
+                      stroke="#191c21"
+                      stroke-width="2"
+                      filter="url(#shadow)"
+                    ></rect>
+                    <rect
+                      x="6"
+                      y="6"
+                      width="98"
+                      height="73"
+                      fill="#e2e8f0"
+                    ></rect>
+                    <circle cx="55" cy="35" r="14" fill="#d97706"></circle>
+                    <rect
+                      x="46"
+                      y="49"
+                      width="18"
+                      height="25"
+                      fill="#b45309"
+                    ></rect>
+                    <text
+                      x="12"
+                      y="20"
+                      font-family="'Fira Code', monospace"
+                      font-size="9"
+                      font-weight="700"
+                      fill="#191c21"
+                    >
+                      KF 4 (Board)
+                    </text>
+                  </g>
+
+                  <!-- Keyframe 7: Desks & Screens -->
+                  <g transform="translate(370, 95)">
+                    <rect
+                      width="110"
+                      height="85"
+                      rx="6"
+                      fill="#ffffff"
+                      stroke="#2563eb"
+                      stroke-width="2.5"
+                      filter="url(#shadow)"
+                    ></rect>
+                    <rect
+                      x="6"
+                      y="6"
+                      width="98"
+                      height="73"
+                      fill="#dbeafe"
+                    ></rect>
+                    <rect
+                      x="25"
+                      y="30"
+                      width="60"
+                      height="35"
+                      fill="#1e293b"
+                    ></rect>
+                    <rect
+                      x="30"
+                      y="35"
+                      width="50"
+                      height="25"
+                      fill="#38bdf8"
+                    ></rect>
+                    <text
+                      x="12"
+                      y="20"
+                      font-family="'Fira Code', monospace"
+                      font-size="9"
+                      font-weight="700"
+                      fill="#2563eb"
+                    >
+                      KF 7 (Anchor)
+                    </text>
+                  </g>
+
+                  <!-- Keyframe 11: Person in red shirt -->
+                  <g transform="translate(545, 125) rotate(8)">
+                    <rect
+                      width="110"
+                      height="85"
+                      rx="6"
+                      fill="#ffffff"
+                      stroke="#191c21"
+                      stroke-width="2"
+                      filter="url(#shadow)"
+                    ></rect>
+                    <rect
+                      x="6"
+                      y="6"
+                      width="98"
+                      height="73"
+                      fill="#fee2e2"
+                    ></rect>
+                    <circle cx="55" cy="32" r="12" fill="#fed7aa"></circle>
+                    <rect
+                      x="44"
+                      y="44"
+                      width="22"
+                      height="30"
+                      fill="#dc2626"
+                    ></rect>
+                    <text
+                      x="12"
+                      y="20"
+                      font-family="'Fira Code', monospace"
+                      font-size="9"
+                      font-weight="700"
+                      fill="#dc2626"
+                    >
+                      KF 11 (Red Shirt)
+                    </text>
+                  </g>
+
+                  <!-- Keyframe 15: Shutter door (loop end) -->
+                  <g transform="translate(710, 180) rotate(16)">
+                    <rect
+                      width="110"
+                      height="85"
+                      rx="6"
+                      fill="#ffffff"
+                      stroke="#191c21"
+                      stroke-width="2"
+                      filter="url(#shadow)"
+                    ></rect>
+                    <rect
+                      x="6"
+                      y="6"
+                      width="98"
+                      height="73"
+                      fill="#cbd5e1"
+                    ></rect>
+                    <line
+                      x1="6"
+                      y1="25"
+                      x2="104"
+                      y2="25"
+                      stroke="#94a3b8"
+                      stroke-width="1.5"
+                    ></line>
+                    <line
+                      x1="6"
+                      y1="45"
+                      x2="104"
+                      y2="45"
+                      stroke="#94a3b8"
+                      stroke-width="1.5"
+                    ></line>
+                    <text
+                      x="12"
+                      y="20"
+                      font-family="'Fira Code', monospace"
+                      font-size="9"
+                      font-weight="700"
+                      fill="#191c21"
+                    >
+                      KF 15 (Loop End)
+                    </text>
+                  </g>
+                </g>
+              </g>
+
+              <!-- Dynamic Overlays Layer -->
+              <g id="keypointsLayer" opacity="0">
+                <g transform="translate(250, 215)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(265, 255)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(280, 175)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(410, 215)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(425, 255)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(440, 175)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(555, 155)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(570, 205)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(540, 235)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(695, 155)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(710, 205)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+
+                <g transform="translate(685, 235)">
+                  <circle
+                    cx="0"
+                    cy="0"
+                    r="5"
+                    fill="none"
+                    stroke="#2563eb"
+                    stroke-width="2"
+                  ></circle>
+                  <circle cx="0" cy="0" r="1.5" fill="#2563eb"></circle>
+                </g>
+              </g>
+              <g id="matchesLayer" opacity="0">
+                <line
+                  x1="250"
+                  y1="215"
+                  x2="410"
+                  y2="215"
+                  stroke="#059669"
+                  stroke-width="2"
+                ></line>
+                <line
+                  x1="265"
+                  y1="255"
+                  x2="425"
+                  y2="255"
+                  stroke="#059669"
+                  stroke-width="2"
+                ></line>
+                <line
+                  x1="555"
+                  y1="155"
+                  x2="695"
+                  y2="155"
+                  stroke="#059669"
+                  stroke-width="2.2"
+                ></line>
+                <line
+                  x1="570"
+                  y1="205"
+                  x2="710"
+                  y2="205"
+                  stroke="#059669"
+                  stroke-width="2.2"
+                ></line>
+                <line
+                  x1="540"
+                  y1="235"
+                  x2="685"
+                  y2="235"
+                  stroke="#059669"
+                  stroke-width="2.2"
+                ></line>
+              </g>
+              <g id="homographyLayer" opacity="0">
+                <g transform="translate(130, 95)">
+                  <rect
+                    width="720"
+                    height="195"
+                    rx="10"
+                    fill="#191c21"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <!-- Sequential Column -->
+                  <rect
+                    x="20"
+                    y="20"
+                    width="330"
+                    height="155"
+                    rx="8"
+                    fill="#2d3748"
+                  ></rect>
+                  <text
+                    x="36"
+                    y="48"
+                    font-family="'Plus Jakarta Sans', sans-serif"
+                    font-size="14"
+                    font-weight="800"
+                    fill="#ef4444"
+                  >
+                    SEQUENTIAL ANCHOR (IMG 3 REF)
+                  </text>
+                  <text
+                    x="36"
+                    y="76"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#cbd5e1"
+                  >
+                    Chain Length: N-1 = 2 hops
+                  </text>
+                  <text
+                    x="36"
+                    y="102"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#cbd5e1"
+                  >
+                    Canvas Size: 3574 × 2876 px
+                  </text>
+                  <text
+                    x="36"
+                    y="128"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#fca5a5"
+                  >
+                    Left image stretched &amp; slanted
+                  </text>
+                  <text
+                    x="36"
+                    y="152"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#94a3b8"
+                  >
+                    Error compounds along full chain
+                  </text>
+
+                  <!-- Centre Column -->
+                  <rect
+                    x="370"
+                    y="20"
+                    width="330"
+                    height="155"
+                    rx="8"
+                    fill="#1e293b"
+                  ></rect>
+                  <text
+                    x="386"
+                    y="48"
+                    font-family="'Plus Jakarta Sans', sans-serif"
+                    font-size="14"
+                    font-weight="800"
+                    fill="#10b981"
+                  >
+                    CENTRE ANCHOR (IMG 2 REF - OURS)
+                  </text>
+                  <text
+                    x="386"
+                    y="76"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#cbd5e1"
+                  >
+                    Chain Length: 1 hop each side
+                  </text>
+                  <text
+                    x="386"
+                    y="102"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#10b981"
+                    font-weight="700"
+                  >
+                    Canvas Size: 3277 × 2656 px (~8% smaller)
+                  </text>
+                  <text
+                    x="386"
+                    y="128"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#a7f3d0"
+                  >
+                    Balanced, symmetric perspective
+                  </text>
+                  <text
+                    x="386"
+                    y="152"
+                    font-family="'Fira Code', monospace"
+                    font-size="11"
+                    fill="#94a3b8"
+                  >
+                    Optimal multi-image strategy
+                  </text>
+                </g>
+              </g>
+              <g id="seamLayer" opacity="0">
+                <g transform="translate(140, 65)">
+                  <rect
+                    x="200"
+                    y="12"
+                    width="60"
+                    height="266"
+                    fill="url(#seamGrad)"
+                  ></rect>
+                  <rect
+                    x="430"
+                    y="12"
+                    width="60"
+                    height="266"
+                    fill="url(#seamGrad)"
+                  ></rect>
+                  <line
+                    x1="230"
+                    y1="12"
+                    x2="230"
+                    y2="278"
+                    stroke="#10b981"
+                    stroke-width="2"
+                    stroke-dasharray="4,4"
+                  ></line>
+                  <line
+                    x1="460"
+                    y1="12"
+                    x2="460"
+                    y2="278"
+                    stroke="#10b981"
+                    stroke-width="2"
+                    stroke-dasharray="4,4"
+                  ></line>
+                  <text
+                    x="238"
+                    y="32"
+                    font-family="'Fira Code', monospace"
+                    font-size="10"
+                    fill="#10b981"
+                    font-weight="700"
+                  >
+                    SEAM 1-2
+                  </text>
+                  <text
+                    x="468"
+                    y="32"
+                    font-family="'Fira Code', monospace"
+                    font-size="10"
+                    fill="#10b981"
+                    font-weight="700"
+                  >
+                    SEAM 2-3
+                  </text>
+                </g>
+              </g>
+              <g id="benchmarkLayer" opacity="0">
+                <g transform="translate(130, 95)">
+                  <rect
+                    width="720"
+                    height="205"
+                    rx="10"
+                    fill="#ffffff"
+                    stroke="#191c21"
+                    stroke-width="2"
+                    filter="url(#shadow)"
+                  ></rect>
+                  <rect
+                    x="18"
+                    y="18"
+                    width="330"
+                    height="168"
+                    rx="8"
+                    fill="#f8f6f0"
+                    stroke="#cfc8b8"
+                  ></rect>
+                  <text
+                    x="36"
+                    y="46"
+                    font-family="'Plus Jakarta Sans', sans-serif"
+                    font-size="15"
+                    font-weight="800"
+                    fill="#191c21"
+                  >
+                    OUR CUSTOM PIPELINE
+                  </text>
+                  <text
+                    x="36"
+                    y="76"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#10b981"
+                    font-weight="700"
+                  >
+                    ✓ STATUS: COMPLETE SUCCESS
+                  </text>
+                  <text
+                    x="36"
+                    y="102"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#716e66"
+                  >
+                    ✓ Clean 3277×2656 px panorama
+                  </text>
+                  <text
+                    x="36"
+                    y="128"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#716e66"
+                  >
+                    ✓ Center-anchored chain
+                  </text>
+                  <text
+                    x="36"
+                    y="154"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#191c21"
+                    font-weight="700"
+                  >
+                    Robust to weak foliage match
+                  </text>
+
+                  <rect
+                    x="372"
+                    y="18"
+                    width="330"
+                    height="168"
+                    rx="8"
+                    fill="#fef2f2"
+                    stroke="#fecaca"
+                  ></rect>
+                  <text
+                    x="390"
+                    y="46"
+                    font-family="'Plus Jakarta Sans', sans-serif"
+                    font-size="15"
+                    font-weight="800"
+                    fill="#dc2626"
+                  >
+                    cv2.Stitcher_create(PANORAMA)
+                  </text>
+                  <text
+                    x="390"
+                    y="76"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#dc2626"
+                    font-weight="700"
+                  >
+                    ✗ FAILED: STATUS 3
+                  </text>
+                  <text
+                    x="390"
+                    y="102"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#716e66"
+                  >
+                    Camera parameter adjustment failed
+                  </text>
+                  <text
+                    x="390"
+                    y="128"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#716e66"
+                  >
+                    slide13_opencv_stitcher output missing
+                  </text>
+                  <text
+                    x="390"
+                    y="154"
+                    font-family="'Fira Code', monospace"
+                    font-size="12"
+                    fill="#dc2626"
+                    font-weight="700"
+                  >
+                    Black-box estimator broke down
+                  </text>
+                </g>
+              </g>
+            </svg>
+          </div>
+
+          <!-- Live Metric Tags Bar -->
+          <div class="tag-bar mono" id="tagBar">
+            <div class="tag-item">
+              <span id="tagLbl1">TOTAL FRAMES</span>
+              <span class="tag-val" id="tag1">708 frames (23.6s)</span>
+            </div>
+            <div class="tag-item">
+              <span id="tagLbl2">TEMPORAL STRIDE</span>
+              <span class="tag-val" id="tag2">Step = 11 frames</span>
+            </div>
+            <div class="tag-item">
+              <span id="tagLbl3">CANDIDATES</span>
+              <span class="tag-val" id="tag3">60 frames</span>
+            </div>
+            <div class="tag-item">
+              <span id="tagLbl4">MOTION TYPE</span>
+              <span class="tag-val" id="tag4">360° Rotational Pan</span>
+            </div>
+            <div class="tag-item">
+              <span id="tagLbl5">RESOLUTION</span>
+              <span class="tag-val" id="tag5">1280 × 720 px</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Bottom Technical Takeaway & Analysis Banner -->
+      <div class="card-footer">
+        <div class="takeaway-badge mono">Technical Analysis</div>
+        <div class="big-idea-text" id="bigIdeaContent">
+          <b>Temporal Subsampling:</b> Video captures 30 frames per second.
+          Processing adjacent video frames directly adds negligible baseline
+          while drastically multiplying chain error. We temporally stride to 60
+          candidate frames across the 23.6-second duration.
+        </div>
+      </div>
+    </main>
+
+    <script>
+      // Pipeline State
+      let currentStep = 0;
+      const totalSteps = 6;
+      let currentDataset = 1;
+      let isAuto = false;
+      let autoInterval = null;
+
+      // SVG elements
+      const ds1Scene = document.getElementById("ds1Scene");
+      const ds2Scene = document.getElementById("ds2Scene");
+      const ds3Scene = document.getElementById("ds3Scene");
+      const ds1Img1 = document.getElementById("ds1Img1");
+      const ds1Img2 = document.getElementById("ds1Img2");
+      const ds2Img1 = document.getElementById("ds2Img1");
+      const ds2Img2 = document.getElementById("ds2Img2");
+      const ds2Img3 = document.getElementById("ds2Img3");
+      const ds3Filmstrip = document.getElementById("ds3Filmstrip");
+
+      const keypointsLayer = document.getElementById("keypointsLayer");
+      const matchesLayer = document.getElementById("matchesLayer");
+      const homographyLayer = document.getElementById("homographyLayer");
+      const seamLayer = document.getElementById("seamLayer");
+      const benchmarkLayer = document.getElementById("benchmarkLayer");
+      const canvasFloorLabel = document.getElementById("canvasFloorLabel");
+
+      const promptQuestion = document.getElementById("promptQuestion");
+      const promptInstruction = document.getElementById("promptInstruction");
+      const bigIdeaContent = document.getElementById("bigIdeaContent");
+
+      const tagLbl1 = document.getElementById("tagLbl1");
+      const tagLbl2 = document.getElementById("tagLbl2");
+      const tagLbl3 = document.getElementById("tagLbl3");
+      const tagLbl4 = document.getElementById("tagLbl4");
+      const tagLbl5 = document.getElementById("tagLbl5");
+
+      const tag1 = document.getElementById("tag1");
+      const tag2 = document.getElementById("tag2");
+      const tag3 = document.getElementById("tag3");
+      const tag4 = document.getElementById("tag4");
+      const tag5 = document.getElementById("tag5");
+
+      // Switch Dataset logic
+      function switchDataset(dsNum) {
+        currentDataset = dsNum;
+        document.querySelectorAll(".dataset-tab").forEach((tab, idx) => {
+          tab.className =
+            idx + 1 === dsNum ? "dataset-tab active" : "dataset-tab";
+        });
+
+        // Update scenes visibility
+        ds1Scene.style.display = dsNum === 1 ? "inline" : "none";
+        ds2Scene.style.display = dsNum === 2 ? "inline" : "none";
+        ds3Scene.style.display = dsNum === 3 ? "inline" : "none";
+
+        // Update button labels per dataset
+        if (dsNum === 1) {
+          canvasFloorLabel.innerText =
+            "DATASET 1 CANVAS: 2 DRONE IMAGES [1600 × 1200 → 2489 × 1393]";
+          document.getElementById("btnText0").innerText = "Feature Detection";
+          document.getElementById("btnText1").innerText = "k-NN & Lowe's Ratio";
+          document.getElementById("btnText2").innerText = "RANSAC Inliers";
+          document.getElementById("btnText3").innerText = "Canvas Bounds & T@H";
+          document.getElementById("btnText4").innerText =
+            "Warp & Multiband Blend";
+          document.getElementById("btnText5").innerText = "Benchmark vs cv2";
+        } else if (dsNum === 2) {
+          canvasFloorLabel.innerText =
+            "DATASET 2 CANVAS: 3 SQUARE IMAGES [CENTRE ANCHOR 3277 × 2656]";
+          document.getElementById("btnText0").innerText =
+            "Pairwise Keypoints (1→2, 2→3)";
+          document.getElementById("btnText1").innerText =
+            "Weak Link Matching (Lawn)";
+          document.getElementById("btnText2").innerText =
+            "RANSAC & Parallax Step";
+          document.getElementById("btnText3").innerText =
+            "Centre vs Sequential Anchor";
+          document.getElementById("btnText4").innerText =
+            "Gain Comp & Blending";
+          document.getElementById("btnText5").innerText =
+            "Benchmark (cv2 Status 3)";
+        } else if (dsNum === 3) {
+          canvasFloorLabel.innerText =
+            "DATASET 3 CANVAS: 360° LAB SWEEP [8481 × 3033 / 12k px GUARD]";
+          document.getElementById("btnText0").innerText =
+            "Temporal Sampling (60 frames)";
+          document.getElementById("btnText1").innerText =
+            "Keyframe Overlap (15 frames)";
+          document.getElementById("btnText2").innerText =
+            "Chain Drift & Homography";
+          document.getElementById("btnText3").innerText = "12k px Canvas Guard";
+          document.getElementById("btnText4").innerText =
+            "Planar Arc ('Smile') Result";
+          document.getElementById("btnText5").innerText =
+            "Benchmark vs cv2 SCANS";
+        }
+
+        goToStep(0);
+      }
+
+      // Step Rendering Logic
+      function updateStepUI() {
+        for (let i = 0; i < totalSteps; i++) {
+          const btn = document.getElementById(`stepBtn${i}`);
+          btn.className = i === currentStep ? "step-btn active" : "step-btn";
+        }
+
+        // Reset dynamic layers
+        keypointsLayer.setAttribute("opacity", "0");
+        matchesLayer.setAttribute("opacity", "0");
+        homographyLayer.setAttribute("opacity", "0");
+        seamLayer.setAttribute("opacity", "0");
+        benchmarkLayer.setAttribute("opacity", "0");
+
+        // Reset transforms
+        ds1Img1.setAttribute("transform", "translate(110, 75)");
+        ds1Img2.setAttribute("transform", "translate(540, 75)");
+        ds2Img1.setAttribute("transform", "translate(70, 65)");
+        ds2Img2.setAttribute("transform", "translate(365, 65)");
+        ds2Img3.setAttribute("transform", "translate(660, 65)");
+
+        if (currentDataset === 1) {
+          renderDataset1();
+        } else if (currentDataset === 2) {
+          renderDataset2();
+        } else if (currentDataset === 3) {
+          renderDataset3();
+        }
+      }
+
+      // DATASET 1: 2 Images (AR-Drone on wall)
+      function renderDataset1() {
+        if (currentStep === 0) {
+          promptQuestion.innerText =
+            "Step 1: Feature Detection & Ablation Study (features.py)";
+          promptInstruction.innerText =
+            "Evaluated SIFT (128-D float), AKAZE (binary M-LDB), and ORB (rBRIEF) on low-texture walls.";
+          drawDS1Keypoints();
+          keypointsLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "DETECTOR";
+          tag1.innerText = "SIFT (128-D)";
+          tagLbl2.innerText = "RATIO MATCHES";
+          tag2.innerText = "234";
+          tagLbl3.innerText = "INLIERS";
+          tag3.innerText = "118 (50.4%)";
+          tagLbl4.innerText = "RMSE";
+          tag4.innerText = "1.69 px";
+          tagLbl5.innerText = "RUNTIME";
+          tag5.innerText = "265.5 ms";
+
+          bigIdeaContent.innerHTML =
+            "<b>SIFT Selected over ORB & AKAZE:</b> While ORB is fastest (78.5 ms, 65.9% inliers), SIFT yields the lowest reprojection RMSE (1.69 px vs 1.95 px for AKAZE). SIFT was selected for its superior stability on feature-sparse interior wall textures.";
+        } else if (currentStep === 1) {
+          promptQuestion.innerText =
+            "Step 2: k-NN Matching with Lowe's Ratio Test (features.py)";
+          promptInstruction.innerText =
+            "cv2.BFMatcher(NORM_L2) with k=2 nearest neighbours. Kept matches satisfying: dist1 < 0.75 · dist2.";
+          drawDS1Keypoints();
+          drawDS1Matches(false);
+          keypointsLayer.setAttribute("opacity", "1");
+          matchesLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "MATCHER";
+          tag1.innerText = "BFMatcher (NORM_L2)";
+          tagLbl2.innerText = "CRITERION";
+          tag2.innerText = "Ratio < 0.75";
+          tagLbl3.innerText = "GOOD MATCHES";
+          tag3.innerText = "234 pairs";
+          tagLbl4.innerText = "REJECTED";
+          tag4.innerText = "~72% ambiguous";
+          tagLbl5.innerText = "STATUS";
+          tag5.innerText = "FILTERED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Lowe's Ratio Criterion:</b> Eliminates false matches across repetitive patterns (skirting board joints, floor lines). When the first and second nearest neighbors have similar Euclidean distance, the correspondence is rejected as ambiguous.";
+        } else if (currentStep === 2) {
+          promptQuestion.innerText =
+            "Step 3: RANSAC Robust Planar Estimation (features.py)";
+          promptInstruction.innerText =
+            "cv2.findHomography(RANSAC, 3.5 px threshold). Isolates the wall plane; flags rotor parallax as outliers.";
+          drawDS1Keypoints();
+          drawDS1Matches(true);
+          keypointsLayer.setAttribute("opacity", "1");
+          matchesLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "RANSAC";
+          tag1.innerText = "4-pt DLT (3.5 px)";
+          tagLbl2.innerText = "INLIERS";
+          tag2.innerText = "118 pairs";
+          tagLbl3.innerText = "INLIER %";
+          tag3.innerText = "50.4%";
+          tagLbl4.innerText = "RMSE";
+          tag4.innerText = "1.69 px";
+          tagLbl5.innerText = "OUTLIERS";
+          tag5.innerText = "116 (Parallax)";
+
+          bigIdeaContent.innerHTML =
+            "<b>Planar Parallax Limitation:</b> The drone body sits ~0.5 m in front of the wall. Because a single homography matrix assumes a single geometric plane, RANSAC fits the background wall and correctly treats rotor points as parallax outliers.";
+        } else if (currentStep === 3) {
+          promptQuestion.innerText =
+            "Step 4: Canvas Bounds & Translation Matrix T (warping.py)";
+          promptInstruction.innerText =
+            "compute_canvas_bounds() projects 4 corners via H to compute T=[[1,0,-xmin],[0,1,-ymin],[0,0,1]].";
+
+          homographyLayer.innerHTML = `
+          <g transform="translate(330, 115)">
+            <rect width="330" height="155" rx="10" fill="#191c21" filter="url(#shadow)"/>
+            <text x="24" y="34" font-family="'Fira Code', monospace" font-size="12.5" fill="#f1b83c" font-weight="700">CANVAS BOUNDS & TRANSLATION T</text>
+            <text x="24" y="62" font-family="'Fira Code', monospace" font-size="12" fill="#ffffff">Compound Transform: M = T @ H</text>
+            <text x="24" y="86" font-family="'Fira Code', monospace" font-size="12" fill="#10b981">x_min: -284 px  →  tx = +284 px</text>
+            <text x="24" y="110" font-family="'Fira Code', monospace" font-size="12" fill="#10b981">y_min:  -42 px  →  ty =  +42 px</text>
+            <text x="24" y="134" font-family="'Fira Code', monospace" font-size="11" fill="#8e897e">Safety Guard: max_dim &lt; 12,000 px</text>
+          </g>
+        `;
+          homographyLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "OUTPUT SIZE";
+          tag1.innerText = "2489 × 1393";
+          tagLbl2.innerText = "TRANSLATION tx";
+          tag2.innerText = "+284 px";
+          tagLbl3.innerText = "TRANSLATION ty";
+          tag2.innerText = "+42 px";
+          tagLbl4.innerText = "CLIPPING";
+          tag4.innerText = "PREVENTED";
+          tagLbl5.innerText = "SAFETY";
+          tag5.innerText = "PASS (<12k)";
+
+          bigIdeaContent.innerHTML =
+            "<b>Preventing Coordinate Clipping:</b> Without the offset translation <code>T</code>, warping with pure <code>H</code> into a standard canvas truncates any image content mapped to negative coordinates. <code>compute_canvas_bounds</code> shifts the entire scene safely into view.";
+        } else if (currentStep === 4) {
+          promptQuestion.innerText =
+            "Step 5: Inverse Warping & 4-Level Multiband Blend (warping.py)";
+          promptInstruction.innerText =
+            "cv2.warpPerspective(INTER_LINEAR) + Burt-Adelson Laplacian pyramid blending with 1px mask erosion.";
+
+          ds1Img1.setAttribute("transform", "translate(220, 75)");
+          ds1Img2.setAttribute("transform", "translate(430, 75)");
+
+          seamLayer.innerHTML = `
+          <g transform="translate(430, 75)">
+            <rect x="0" y="0" width="130" height="235" fill="url(#seamGrad)"/>
+            <line x1="65" y1="0" x2="65" y2="235" stroke="#10b981" stroke-width="2.5" stroke-dasharray="4,4"/>
+            <text x="75" y="32" font-family="'Fira Code', monospace" font-size="11" fill="#10b981" font-weight="700">LAPLACIAN BLEND SEAM</text>
+          </g>
+        `;
+          seamLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "BLENDING";
+          tag1.innerText = "Multiband Pyramid";
+          tagLbl2.innerText = "LEVELS";
+          tag2.innerText = "4 octaves";
+          tagLbl3.innerText = "EROSION";
+          tag3.innerText = "1 px boundary";
+          tagLbl4.innerText = "GAIN COMP";
+          tag4.innerText = "[0.7, 1.4]";
+          tagLbl5.innerText = "ARTEFACT";
+          tag5.innerText = "Faint rotor ghost";
+
+          bigIdeaContent.innerHTML =
+            "<b>Multiband (Burt-Adelson) Blending:</b> Low spatial frequencies blend over broad regions to eliminate illumination steps, while high spatial frequencies blend sharply to retain wall and drone edge crispness. A faint ghost on the top-left rotor ring remains due to the 0.5 m parallax.";
+        } else if (currentStep === 5) {
+          promptQuestion.innerText =
+            "Step 6: Comparative Benchmark vs cv2.Stitcher_create";
+          promptInstruction.innerText =
+            "cv2.Stitcher is strictly prohibited for main execution, but permitted for comparative evaluation.";
+
+          ds1Img1.setAttribute("transform", "translate(220, 75)");
+          ds1Img2.setAttribute("transform", "translate(430, 75)");
+
+          benchmarkLayer.innerHTML = `
+          <g transform="translate(130, 95)">
+            <rect width="720" height="205" rx="10" fill="#ffffff" stroke="#191c21" stroke-width="2" filter="url(#shadow)"/>
+            <rect x="18" y="18" width="330" height="168" rx="8" fill="#f8f6f0" stroke="#cfc8b8"/>
+            <text x="36" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#191c21">CUSTOM SIFT PIPELINE</text>
+            <text x="36" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">✓ RMSE: 1.69 px (Tight inlier fit)</text>
+            <text x="36" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">✓ Full AR-Drone, can, door in 1 frame</text>
+            <text x="36" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#10b981" font-weight="700">✓ Execution Time: 265.5 ms</text>
+            <text x="36" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#191c21" font-weight="700">Full parameter auditability</text>
+
+            <rect x="372" y="18" width="330" height="168" rx="8" fill="#f8f6f0" stroke="#cfc8b8"/>
+            <text x="390" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#191c21">cv2.Stitcher_create()</text>
+            <text x="390" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">− Baseline reference only</text>
+            <text x="390" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">− Black-box bundle adjustment</text>
+            <text x="390" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#2563eb" font-weight="700">− Execution Time: ~210 ms</text>
+            <text x="390" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626" font-weight="700">Prohibited in project brief</text>
+          </g>
+        `;
+          benchmarkLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "CUSTOM PIPELINE";
+          tag1.innerText = "SUCCESS (2489×1393)";
+          tagLbl2.innerText = "PARALLAX GHOST";
+          tag2.innerText = "Rotor Ring (<0.5m)";
+          tagLbl3.innerText = "ACCURACY";
+          tag3.innerText = "1.69 px RMSE";
+          tagLbl4.innerText = "OPENCV BRIEF";
+          tag4.innerText = "COMPLIANT";
+          tagLbl5.innerText = "EVALUATION";
+          tag5.innerText = "COMPLETE";
+
+          bigIdeaContent.innerHTML =
+            "<b>Compliance & Diagnostic Findings:</b> The custom pipeline satisfies all requirements without calling <code>cv2.Stitcher_create</code>. It reconstructs the complete drone, Coke can, and wall structure seamlessly with measurable pixel residuals.";
+        }
+      }
+
+      // DATASET 2: 3 Square Images (Trees, Glass building, Lawn)
+      function renderDataset2() {
+        if (currentStep === 0) {
+          promptQuestion.innerText =
+            "Step 1: Pairwise Keypoints on 3 City Square Images (features.py)";
+          promptInstruction.innerText =
+            "IMG_7984, IMG_7985, IMG_7986 (1600 × 2133 portrait). Features detected across building facade, trees, and lawn.";
+          drawDS2Keypoints();
+          keypointsLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "IMAGE 1→2";
+          tag1.innerText = "112 matches (Grass/Trees)";
+          tagLbl2.innerText = "IMAGE 2→3";
+          tag2.innerText = "326 matches (Facade)";
+          tagLbl3.innerText = "PAIR 1→2 INLIERS";
+          tag3.innerText = "40 (35.7%) - Weak Link";
+          tagLbl4.innerText = "PAIR 2→3 INLIERS";
+          tag4.innerText = "210 (64.4%) - Strong";
+          tagLbl5.innerText = "STATUS";
+          tag5.innerText = "DETECTED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Asymmetric Matching Quality:</b> Pair 1→2 contains organic tree leaves and plain lawn, yielding only 40 inliers (35.7%, 1.47 px RMSE). Pair 2→3 spans the textured glass facade, generating 210 inliers (64.4%, 1.14 px RMSE).";
+        } else if (currentStep === 1) {
+          promptQuestion.innerText =
+            "Step 2: Resolving the Weak Link on Plain Grass & Foliage (features.py)";
+          promptInstruction.innerText =
+            "Lowe's ratio test prunes repetitive foliage textures to preserve genuine structural corner matches.";
+          drawDS2Keypoints();
+          drawDS2Matches();
+          keypointsLayer.setAttribute("opacity", "1");
+          matchesLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "PAIR 1→2";
+          tag1.innerText = "40 Inliers (35.7%)";
+          tagLbl2.innerText = "PAIR 2→3";
+          tag2.innerText = "210 Inliers (64.4%)";
+          tagLbl3.innerText = "RMSE 1→2";
+          tag3.innerText = "1.47 px";
+          tagLbl4.innerText = "RMSE 2→3";
+          tag4.innerText = "1.14 px";
+          tagLbl5.innerText = "RATIO TEST";
+          tag5.innerText = "0.75 APPLIED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Filtering Texture Ambiguity:</b> Natural foliage generates clustered, ambiguous descriptors. Lowe's 0.75 test drops over 65% of false matches in the grass region, preventing incorrect homography warping angles.";
+        } else if (currentStep === 2) {
+          promptQuestion.innerText =
+            "Step 3: RANSAC Planar Fit & Foreground Parallax Paving Step";
+          promptInstruction.innerText =
+            "RANSAC fits the distant glass building. Foreground paving stones (~2m) exhibit residual parallax.";
+          drawDS2Keypoints();
+          drawDS2Matches();
+          keypointsLayer.setAttribute("opacity", "1");
+          matchesLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "DOMINANT PLANE";
+          tag1.innerText = "Glass Building (Far)";
+          tagLbl2.innerText = "FOREGROUND";
+          tag2.innerText = "Paving / Planter (Near)";
+          tagLbl3.innerText = "PARALLAX STEP";
+          tag3.innerText = "Noticeable in paving";
+          tagLbl4.innerText = "INLIER FIT";
+          tag4.innerText = "Building Aligned";
+          tagLbl5.innerText = "DIAGNOSTIC";
+          tag5.innerText = "PARALLAX IDENTIFIED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Foreground Paving Discontinuity:</b> The pavement and planter in the foreground sit much closer to the camera than the glass building. Because homography assumes a single depth plane, a small step appears in the drainage channel and paving.";
+        } else if (currentStep === 3) {
+          promptQuestion.innerText =
+            "Step 4: Centre Anchor vs Sequential Anchor Architecture (warping.py)";
+          promptInstruction.innerText =
+            "Centre anchor (IMG_7985) halves chain length: H_left = H21, H_right = H23. Yields ~8% smaller canvas size.";
+
+          homographyLayer.innerHTML = `
+          <g transform="translate(130, 95)">
+            <rect width="720" height="195" rx="10" fill="#191c21" filter="url(#shadow)"/>
+            <!-- Sequential Column -->
+            <rect x="20" y="20" width="330" height="155" rx="8" fill="#2d3748"/>
+            <text x="36" y="48" font-family="'Plus Jakarta Sans', sans-serif" font-size="14" font-weight="800" fill="#ef4444">SEQUENTIAL ANCHOR (IMG 3 REF)</text>
+            <text x="36" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#cbd5e1">Chain Length: N-1 = 2 hops</text>
+            <text x="36" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#cbd5e1">Canvas Size: 3574 × 2876 px</text>
+            <text x="36" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#fca5a5">Left image stretched & slanted</text>
+            <text x="36" y="152" font-family="'Fira Code', monospace" font-size="11" fill="#94a3b8">Error compounds along full chain</text>
+
+            <!-- Centre Column -->
+            <rect x="370" y="20" width="330" height="155" rx="8" fill="#1e293b"/>
+            <text x="386" y="48" font-family="'Plus Jakarta Sans', sans-serif" font-size="14" font-weight="800" fill="#10b981">CENTRE ANCHOR (IMG 2 REF - OURS)</text>
+            <text x="386" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#cbd5e1">Chain Length: 1 hop each side</text>
+            <text x="386" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#10b981" font-weight="700">Canvas Size: 3277 × 2656 px (~8% smaller)</text>
+            <text x="386" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#a7f3d0">Balanced, symmetric perspective</text>
+            <text x="386" y="152" font-family="'Fira Code', monospace" font-size="11" fill="#94a3b8">Optimal multi-image strategy</text>
+          </g>
+        `;
+          homographyLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "CENTRE CANVAS";
+          tag1.innerText = "3277 × 2656";
+          tagLbl2.innerText = "SEQUENTIAL CANVAS";
+          tag2.innerText = "3574 × 2876";
+          tagLbl3.innerText = "AREA SAVINGS";
+          tag3.innerText = "~8% smaller";
+          tagLbl4.innerText = "MAX HOPS";
+          tag4.innerText = "1 hop (Halved)";
+          tagLbl5.innerText = "DISTORTION";
+          tag5.innerText = "MINIMISED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Why Centre Anchoring Wins:</b> Anchoring to the middle frame (Image 2) propagates transforms outward symmetrically. This halves the maximum homography multiplication depth, preserving perspective and shrinking canvas area by ~8%.";
+        } else if (currentStep === 4) {
+          promptQuestion.innerText =
+            "Step 5: Gain Compensation & Multiband Blending on Square Scene";
+          promptInstruction.innerText =
+            "Greedy breadth-first gain match [0.7, 1.4] evens out Image 3 exposure. 4-level pyramid preserves branch sharpness.";
+
+          ds2Img1.setAttribute("transform", "translate(140, 65)");
+          ds2Img2.setAttribute("transform", "translate(370, 65)");
+          ds2Img3.setAttribute("transform", "translate(600, 65)");
+
+          seamLayer.innerHTML = `
+          <g transform="translate(140, 65)">
+            <rect x="200" y="12" width="60" height="266" fill="url(#seamGrad)"/>
+            <rect x="430" y="12" width="60" height="266" fill="url(#seamGrad)"/>
+            <line x1="230" y1="12" x2="230" y2="278" stroke="#10b981" stroke-width="2" stroke-dasharray="4,4"/>
+            <line x1="460" y1="12" x2="460" y2="278" stroke="#10b981" stroke-width="2" stroke-dasharray="4,4"/>
+            <text x="238" y="32" font-family="'Fira Code', monospace" font-size="10" fill="#10b981" font-weight="700">SEAM 1-2</text>
+            <text x="468" y="32" font-family="'Fira Code', monospace" font-size="10" fill="#10b981" font-weight="700">SEAM 2-3</text>
+          </g>
+        `;
+          seamLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "BLENDING";
+          tag1.innerText = "Multiband Pyramid";
+          tagLbl2.innerText = "EXPOSURE MATCH";
+          tag2.innerText = "Gain Compensated";
+          tagLbl3.innerText = "GAIN RANGE";
+          tag3.innerText = "[0.7, 1.4]";
+          tagLbl4.innerText = "TREES/SKY";
+          tag4.innerText = "Seamless Transition";
+          tagLbl5.innerText = "CANVAS";
+          tag5.innerText = "3277 × 2656 px";
+
+          bigIdeaContent.innerHTML =
+            "<b>Gain Compensation & Seams:</b> In the original photos, Image 3 is noticeably darker due to auto-exposure. Our breadth-first channel gain compensation normalizes mean overlap intensity, while multiband blending prevents seam visibility.";
+        } else if (currentStep === 5) {
+          promptQuestion.innerText =
+            "Step 6: Benchmark on Dataset 2 — Custom Pipeline vs cv2.Stitcher Failure";
+          promptInstruction.innerText =
+            "cv2.Stitcher PANORAMA mode failed with Status 3. Our custom pipeline generated a full panorama.";
+
+          ds2Img1.setAttribute("transform", "translate(140, 65)");
+          ds2Img2.setAttribute("transform", "translate(370, 65)");
+          ds2Img3.setAttribute("transform", "translate(600, 65)");
+
+          benchmarkLayer.innerHTML = `
+          <g transform="translate(130, 95)">
+            <rect width="720" height="205" rx="10" fill="#ffffff" stroke="#191c21" stroke-width="2" filter="url(#shadow)"/>
+            <rect x="18" y="18" width="330" height="168" rx="8" fill="#f8f6f0" stroke="#cfc8b8"/>
+            <text x="36" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#191c21">OUR CUSTOM PIPELINE</text>
+            <text x="36" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#10b981" font-weight="700">✓ STATUS: COMPLETE SUCCESS</text>
+            <text x="36" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">✓ Clean 3277×2656 px panorama</text>
+            <text x="36" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">✓ Center-anchored chain</text>
+            <text x="36" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#191c21" font-weight="700">Robust to weak foliage match</text>
+
+            <rect x="372" y="18" width="330" height="168" rx="8" fill="#fef2f2" stroke="#fecaca"/>
+            <text x="390" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#dc2626">cv2.Stitcher_create(PANORAMA)</text>
+            <text x="390" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626" font-weight="700">✗ FAILED: STATUS 3</text>
+            <text x="390" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">Camera parameter adjustment failed</text>
+            <text x="390" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">slide13_opencv_stitcher output missing</text>
+            <text x="390" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626" font-weight="700">Black-box estimator broke down</text>
+          </g>
+        `;
+          benchmarkLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "CUSTOM RESULT";
+          tag1.innerText = "SUCCESS (3277×2656)";
+          tagLbl2.innerText = "OPENCV PANORAMA";
+          tag2.innerText = "FAILED (STATUS 3)";
+          tagLbl3.innerText = "OPENCV SCANS";
+          tag3.innerText = "SUCCEEDED (2189×2133)";
+          tagLbl4.innerText = "WINNER";
+          tag4.innerText = "CUSTOM PIPELINE";
+          tagLbl5.innerText = "EVALUATION";
+          tag5.innerText = "COMPLETE";
+
+          bigIdeaContent.innerHTML =
+            "<b>Critical Benchmark Finding:</b> OpenCV's default <code>cv2.Stitcher_create(PANORAMA)</code> completely crashed with Status 3 on Dataset 2. In contrast, our custom modular pipeline succeeded, demonstrating higher real-world reliability on challenging urban scenes.";
+        }
+      }
+
+      // DATASET 3: Video Stream (Lab 360° Rotational Pan)
+      function renderDataset3() {
+        if (currentStep === 0) {
+          promptQuestion.innerText =
+            "Step 1: Frame Extraction & Temporal Striding (stitcher_pipeline.py)";
+          promptInstruction.innerText =
+            "data_3.MP4 contains 708 frames (1280×720, 30fps). Frame step = 708 // 60 = 11, sampling 60 candidates.";
+
+          tagLbl1.innerText = "TOTAL FRAMES";
+          tag1.innerText = "708 frames (23.6s)";
+          tagLbl2.innerText = "TEMPORAL STRIDE";
+          tag2.innerText = "Step = 11 frames";
+          tagLbl3.innerText = "CANDIDATES";
+          tag3.innerText = "60 frames";
+          tagLbl4.innerText = "MOTION TYPE";
+          tag4.innerText = "360° Rotational Pan";
+          tagLbl5.innerText = "RESOLUTION";
+          tag5.innerText = "1280 × 720 px";
+
+          bigIdeaContent.innerHTML =
+            "<b>Temporal Subsampling:</b> Video captures 30 frames per second. Processing adjacent video frames directly adds negligible baseline while drastically multiplying chain error. We temporally stride to 60 candidate frames across the 23.6-second duration.";
+        } else if (currentStep === 1) {
+          promptQuestion.innerText =
+            "Step 2: Overlap-Based Keyframe Selection (select_keyframes_by_overlap)";
+          promptInstruction.innerText =
+            "Accepts frames moving between 0.12 and 0.45 diagonal distance with >= 15 inliers. Subsamples to 15 keyframes.";
+
+          tagLbl1.innerText = "CANDIDATES";
+          tag1.innerText = "60 frames";
+          tagLbl2.innerText = "SELECTED KEYFRAMES";
+          tag2.innerText = "15 keyframes";
+          tagLbl3.innerText = "OVERLAP RANGE";
+          tag3.innerText = "55% – 90% overlap";
+          tagLbl4.innerText = "MIN INLIERS";
+          tag4.innerText = ">= 15 inliers";
+          tagLbl5.innerText = "SUBSAMPLING";
+          tag5.innerText = "np.linspace(0, N, 15)";
+
+          bigIdeaContent.innerHTML =
+            "<b>Keyframe Overlap Heuristic:</b> Redundant frames add cumulative homography drift. By enforcing displacement bounds (0.12 to 0.45 diagonal) and capping at 15 keyframes, we maintain clean overlap while preventing drift accumulation.";
+        } else if (currentStep === 2) {
+          promptQuestion.innerText =
+            "Step 3: Sequential Chain Drift vs Centre-Anchored Propagation";
+          promptInstruction.innerText =
+            "Naive sequential chaining on 12 frames suffers exponential drift. Centre anchor distributes tilt symmetrically.";
+
+          tagLbl1.innerText = "CHAIN TYPE";
+          tag1.innerText = "Centre Anchor (KF 7)";
+          tagLbl2.innerText = "SWEEP ANGLE";
+          tag2.innerText = "~360° Rotation";
+          tagLbl3.innerText = "ERROR MODEL";
+          tag3.innerText = "Accumulated tilt drift";
+          tagLbl4.innerText = "PROPAGATION";
+          tag4.innerText = "Left / Right from Center";
+          tagLbl5.innerText = "STATUS";
+          tag5.innerText = "CHAINED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Cumulative Rotation Drift:</b> In a rotating sweep, tiny pairwise tilt misalignments compound. A sequential chain pushes error to the tail end; our center-anchored chain anchors at Frame 7, distributing the angular distortion symmetrically.";
+        } else if (currentStep === 3) {
+          promptQuestion.innerText =
+            "Step 4: 12,000 px Canvas Safety Guard & Homography Explosion Prevention";
+          promptInstruction.innerText =
+            "warping.py enforces a 12k px threshold. Prevents memory crash when chain approaches projective singularity (w→0).";
+
+          homographyLayer.innerHTML = `
+          <g transform="translate(230, 115)">
+            <rect width="520" height="155" rx="10" fill="#191c21" filter="url(#shadow)"/>
+            <text x="24" y="34" font-family="'Fira Code', monospace" font-size="12.5" fill="#f1b83c" font-weight="700">CANVAS BOUNDS GUARD (12,000 px LIMIT)</text>
+            <text x="24" y="62" font-family="'Fira Code', monospace" font-size="12" fill="#ffffff">Naive 12-frame sequential chain: EXCEEDED 12k px</text>
+            <text x="24" y="86" font-family="'Fira Code', monospace" font-size="12" fill="#ef4444">RuntimeError caught → Prevented out-of-memory crash</text>
+            <text x="24" y="110" font-family="'Fira Code', monospace" font-size="12" fill="#10b981">Keyframe selection + Centre Anchor: 8481 × 3033 px</text>
+            <text x="24" y="134" font-family="'Fira Code', monospace" font-size="11" fill="#8e897e">Fallback mode available: Affine (6 DoF, no w explode)</text>
+          </g>
+        `;
+          homographyLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "SAFETY LIMIT";
+          tag1.innerText = "12,000 px max dim";
+          tagLbl2.innerText = "NAIVE CHAIN";
+          tag2.innerText = "EXPLODED (>12k px)";
+          tagLbl3.innerText = "KEYFRAME CANVAS";
+          tag3.innerText = "8481 × 3033 px (SAFE)";
+          tagLbl4.innerText = "SINGULARITY";
+          tag4.innerText = "w → 0 horizon avoided";
+          tagLbl5.innerText = "GUARD STATUS";
+          tag5.innerText = "PASSED";
+
+          bigIdeaContent.innerHTML =
+            "<b>Preventing Memory Crashes:</b> When projecting panoramic angles >120° onto a single flat plane, projective terms explode as points near the horizon (w→0). Our 12,000 px safety guard catches runaway coordinates and triggers graceful handling.";
+        } else if (currentStep === 4) {
+          promptQuestion.innerText =
+            "Step 5: The Rotational Arc ('Smile') Effect on 360° Planar Projection";
+          promptInstruction.innerText =
+            "All 15 keyframes registered into an 8481 × 3033 mosaic. Curvature caused by planar model on cylindrical motion.";
+
+          tagLbl1.innerText = "MOSAIC SIZE";
+          tag1.innerText = "8481 × 3033 px";
+          tagLbl2.innerText = "KEYFRAMES INCLUDED";
+          tag2.innerText = "15 / 15 (100% of sweep)";
+          tagLbl3.innerText = "SCENE COVERAGE";
+          tag3.innerText = "Shutter → Desks → Shutter";
+          tagLbl4.innerText = "CURVATURE SHAPE";
+          tag4.innerText = "Upward Arc ('Smile')";
+          tagLbl5.innerText = "ROOT CAUSE";
+          tag5.innerText = "Planar vs Spherical geometry";
+
+          bigIdeaContent.innerHTML =
+            "<b>Geometric Constraint Analysis:</b> A planar homography matrix can strictly represent fields of view <180°. Because Dataset 3 is a near-360° pan, the composite bends into an arc with black borders. Every object from start to finish is preserved.";
+        } else if (currentStep === 5) {
+          promptQuestion.innerText =
+            "Step 6: Comparative Evaluation on Video — Custom Pipeline vs cv2.Stitcher SCANS";
+          promptInstruction.innerText =
+            "OpenCV SCANS mode produces a straighter strip but truncates half the sweep. Our pipeline retains 100%.";
+
+          benchmarkLayer.innerHTML = `
+          <g transform="translate(130, 95)">
+            <rect width="720" height="205" rx="10" fill="#ffffff" stroke="#191c21" stroke-width="2" filter="url(#shadow)"/>
+            <rect x="18" y="18" width="330" height="168" rx="8" fill="#f8f6f0" stroke="#cfc8b8"/>
+            <text x="36" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#191c21">OUR CUSTOM PIPELINE</text>
+            <text x="36" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#10b981" font-weight="700">✓ Retains 100% of 360° sweep</text>
+            <text x="36" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">✓ All 15 keyframes registered</text>
+            <text x="36" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626">⚠ Bends into smile arc (planar model)</text>
+            <text x="36" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#191c21" font-weight="700">Full information preservation</text>
+
+            <rect x="372" y="18" width="330" height="168" rx="8" fill="#f8f6f0" stroke="#cfc8b8"/>
+            <text x="390" y="46" font-family="'Plus Jakarta Sans', sans-serif" font-size="15" font-weight="800" fill="#191c21">cv2.Stitcher_create(SCANS)</text>
+            <text x="390" y="76" font-family="'Fira Code', monospace" font-size="12" fill="#2563eb" font-weight="700">✓ Straighter horizontal strip</text>
+            <text x="390" y="102" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626" font-weight="700">✗ DROPPED HALF THE VIDEO</text>
+            <text x="390" y="128" font-family="'Fira Code', monospace" font-size="12" fill="#716e66">Covers only shutter → desk</text>
+            <text x="390" y="154" font-family="'Fira Code', monospace" font-size="12" fill="#dc2626" font-weight="700">Dropped unlinked keyframes</text>
+          </g>
+        `;
+          benchmarkLayer.setAttribute("opacity", "1");
+
+          tagLbl1.innerText = "CUSTOM PIPELINE";
+          tag1.innerText = "FULL 360° (15 KF)";
+          tagLbl2.innerText = "OPENCV SCANS";
+          tag2.innerText = "HALF SWEEP ONLY";
+          tagLbl3.innerText = "CUSTOM ARTEFACT";
+          tag3.innerText = "Curved Arc ('Smile')";
+          tagLbl4.innerText = "OPENCV ARTEFACT";
+          tag4.innerText = "Severe Frame Truncation";
+          tagLbl5.innerText = "VERDICT";
+          tag5.innerText = "TRADE-OFF ANALYSED";
+
+          bigIdeaContent.innerHTML =
+            "<b>The 360° Trade-Off:</b> OpenCV SCANS delivers a straighter output (via bundle adjustment & wave correction) but discards ~50% of the video when matching confidence drops. Our pipeline stitches the entire 360° sequence.";
+        }
+      }
+
+      // Helper functions for drawing Keypoints & Matches
+      function drawDS1Keypoints() {
+        const points = [
+          { x1: 170, y1: 125, x2: 85, y2: 125 },
+          { x1: 120, y1: 93, x2: 35, y2: 93 },
+          { x1: 220, y1: 93, x2: 135, y2: 93 },
+          { x1: 120, y1: 157, x2: 35, y2: 157 },
+          { x1: 220, y1: 157, x2: 135, y2: 157 },
+          { x1: 145, y1: 108, x2: 60, y2: 108 },
+          { x1: 90, y1: 70, x2: 10, y2: 70 },
+          { x1: 230, y1: 125, x2: 145, y2: 125 },
+          { x1: 45, y1: 165, x2: 245, y2: 65, outlier: true },
+          { x1: 280, y1: 55, x2: 30, y2: 180, outlier: true },
+        ];
+        let html = "";
+        points.forEach((pt) => {
+          html += `
+          <g transform="translate(${110 + pt.x1}, ${75 + pt.y1})">
+            <circle cx="0" cy="0" r="6" fill="none" stroke="#2563eb" stroke-width="2"/>
+            <circle cx="0" cy="0" r="2" fill="#2563eb"/>
+            <line x1="0" y1="0" x2="8" y2="-7" stroke="#2563eb" stroke-width="1.8"/>
+          </g>
+          <g transform="translate(${540 + pt.x2}, ${75 + pt.y2})">
+            <circle cx="0" cy="0" r="6" fill="none" stroke="#2563eb" stroke-width="2"/>
+            <circle cx="0" cy="0" r="2" fill="#2563eb"/>
+            <line x1="0" y1="0" x2="8" y2="-7" stroke="#2563eb" stroke-width="1.8"/>
+          </g>
+        `;
+        });
+        keypointsLayer.innerHTML = html;
+      }
+
+      function drawDS1Matches(filter) {
+        const points = [
+          { x1: 170, y1: 125, x2: 85, y2: 125 },
+          { x1: 120, y1: 93, x2: 35, y2: 93 },
+          { x1: 220, y1: 93, x2: 135, y2: 93 },
+          { x1: 120, y1: 157, x2: 35, y2: 157 },
+          { x1: 220, y1: 157, x2: 135, y2: 157 },
+          { x1: 145, y1: 108, x2: 60, y2: 108 },
+          { x1: 90, y1: 70, x2: 10, y2: 70 },
+          { x1: 230, y1: 125, x2: 145, y2: 125 },
+          { x1: 45, y1: 165, x2: 245, y2: 65, outlier: true },
+          { x1: 280, y1: 55, x2: 30, y2: 180, outlier: true },
+        ];
+        let html = "";
+        points.forEach((pt) => {
+          const x1 = 110 + pt.x1;
+          const y1 = 75 + pt.y1;
+          const x2 = 540 + pt.x2;
+          const y2 = 75 + pt.y2;
+          if (pt.outlier) {
+            if (filter) {
+              html += `
+              <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#dc2626" stroke-width="1.8" stroke-dasharray="4,4" opacity="0.65"/>
+              <text x="${(x1 + x2) / 2}" y="${(y1 + y2) / 2}" fill="#dc2626" font-family="'Fira Code', monospace" font-size="14" font-weight="800">×</text>
+            `;
+            } else {
+              html += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#716e66" stroke-width="1.8" opacity="0.6"/>`;
+            }
+          } else {
+            const col = filter ? "#059669" : "#2563eb";
+            html += `
+            <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="2.2"/>
+            <circle cx="${x1}" cy="${y1}" r="3.5" fill="${col}"/>
+            <circle cx="${x2}" cy="${y2}" r="3.5" fill="${col}"/>
+          `;
+          }
+        });
+        matchesLayer.innerHTML = html;
+      }
+
+      function drawDS2Keypoints() {
+        let html = "";
+        const pts = [
+          { g: 1, x: 180, y: 150 },
+          { g: 1, x: 195, y: 190 },
+          { g: 1, x: 210, y: 110 },
+          { g: 2, x: 45, y: 150 },
+          { g: 2, x: 60, y: 190 },
+          { g: 2, x: 75, y: 110 },
+          { g: 2, x: 190, y: 90 },
+          { g: 2, x: 205, y: 140 },
+          { g: 2, x: 175, y: 170 },
+          { g: 3, x: 35, y: 90 },
+          { g: 3, x: 50, y: 140 },
+          { g: 3, x: 25, y: 170 },
+        ];
+        pts.forEach((p) => {
+          const offX = p.g === 1 ? 70 : p.g === 2 ? 365 : 660;
+          html += `
+          <g transform="translate(${offX + p.x}, ${65 + p.y})">
+            <circle cx="0" cy="0" r="5" fill="none" stroke="#2563eb" stroke-width="2"/>
+            <circle cx="0" cy="0" r="1.5" fill="#2563eb"/>
+          </g>
+        `;
+        });
+        keypointsLayer.innerHTML = html;
+      }
+
+      function drawDS2Matches() {
+        let html = "";
+        html += `<line x1="${70 + 180}" y1="${65 + 150}" x2="${365 + 45}" y2="${65 + 150}" stroke="#059669" stroke-width="2"/>`;
+        html += `<line x1="${70 + 195}" y1="${65 + 190}" x2="${365 + 60}" y2="${65 + 190}" stroke="#059669" stroke-width="2"/>`;
+        html += `<line x1="${365 + 190}" y1="${65 + 90}"  x2="${660 + 35}" y2="${65 + 90}"  stroke="#059669" stroke-width="2.2"/>`;
+        html += `<line x1="${365 + 205}" y1="${65 + 140}" x2="${660 + 50}" y2="${65 + 140}" stroke="#059669" stroke-width="2.2"/>`;
+        html += `<line x1="${365 + 175}" y1="${65 + 170}" x2="${660 + 25}" y2="${65 + 170}" stroke="#059669" stroke-width="2.2"/>`;
+        matchesLayer.innerHTML = html;
+      }
+
+      function goToStep(index) {
+        currentStep = index;
+        updateStepUI();
+      }
+
+      function nextStep() {
+        currentStep = (currentStep + 1) % totalSteps;
+        updateStepUI();
+      }
+
+      function toggleAutoMode() {
+        isAuto = !isAuto;
+        const autoBtn = document.getElementById("autoModeBtn");
+        const manualBtn = document.getElementById("manualModeBtn");
+
+        if (isAuto) {
+          autoBtn.className = "mode-btn active";
+          manualBtn.className = "mode-btn";
+          autoInterval = setInterval(() => {
+            nextStep();
+          }, 2800);
+        } else {
+          autoBtn.className = "mode-btn";
+          manualBtn.className = "mode-btn active";
+          clearInterval(autoInterval);
+        }
+      }
+
+      function setManualMode() {
+        if (isAuto) toggleAutoMode();
+      }
+
+      // Initialize
+      switchDataset(1);
+    </script>
+  </body>
+</html>
