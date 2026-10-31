@@ -9,15 +9,16 @@ assessing alignment quality.
 """
 
 import time
-import warnings
 import cv2
 import numpy as np
+from warping import affine_to_homography
 from dataclasses import dataclass, field
 from typing import Dict, Tuple, List, Optional, Sequence
 
 
 # OpenCV's Python bindings do not expose this FLANN index constant.
 FLANN_INDEX_KDTREE = 1
+FLANN_INDEX_LSH = 6
 
 MIN_MATCHES_FOR_TRANSFORM = 4
 
@@ -74,13 +75,14 @@ def match_descriptors(
     train_descriptors: np.ndarray,
     distance_norm: int,
     lowe_ratio: float = 0.75,
-    use_flann: bool = False
+    use_flann: bool = False,
+    flann_checks: int = 50
 ) -> Tuple[List[cv2.DMatch], List[cv2.DMatch]]:
 
     if not has_enough_descriptors(query_descriptors, train_descriptors):
         return [], []
 
-    matcher = create_matcher(distance_norm, use_flann)
+    matcher = create_matcher(distance_norm, use_flann, flann_checks)
     candidate_pairs = matcher.knnMatch(query_descriptors, train_descriptors, k=2)
     return apply_ratio_test(candidate_pairs, lowe_ratio)
 
@@ -93,15 +95,17 @@ def has_enough_descriptors(query_descriptors: Optional[np.ndarray], train_descri
     )
 
 
-# Use brute-force matching by default. FLANN's KD-tree supports L2 descriptors; binary descriptors use brute force.
-def create_matcher(distance_norm: int, use_flann: bool = False) -> cv2.DescriptorMatcher:
-    if use_flann and distance_norm != cv2.NORM_L2:
-        warnings.warn("FLANN only supports NORM_L2 descriptors (SIFT); falling back to brute-force matching.")
-    if use_flann and distance_norm == cv2.NORM_L2:
+# Use brute-force matching by default. With use_flann, float (L2) descriptors use a KD-tree index and binary
+# descriptors use an LSH index. Both are approximate, and `flann_checks` trades accuracy for speed.
+def create_matcher(distance_norm: int, use_flann: bool = False, flann_checks: int = 50) -> cv2.DescriptorMatcher:
+    if not use_flann:
+        return cv2.BFMatcher(distance_norm, crossCheck=False)
+
+    if distance_norm == cv2.NORM_L2:
         index_params = {'algorithm': FLANN_INDEX_KDTREE, 'trees': 5}
-        search_params = {'checks': 50}
-        return cv2.FlannBasedMatcher(index_params, search_params)
-    return cv2.BFMatcher(distance_norm, crossCheck=False)
+    else:
+        index_params = {'algorithm': FLANN_INDEX_LSH, 'table_number': 12, 'key_size': 20, 'multi_probe_level': 2}
+    return cv2.FlannBasedMatcher(index_params, {'checks': flann_checks})
 
 
 # Keep matches whose best candidate is sufficiently closer than the second-best.
@@ -162,7 +166,10 @@ def estimate_homography(
     ransac_threshold: float = 3.5,
     estimate_affine_only: bool = False,
     max_features: int = 3000,
-    cap_keypoints: bool = False
+    cap_keypoints: bool = False,
+    use_flann: bool = False,
+    flann_checks: int = 50,
+    ransac_method: int = cv2.RANSAC
 ) -> MatchResult:
     """
     Detect and describe features, match descriptors, and use RANSAC to estimate
@@ -177,7 +184,8 @@ def estimate_homography(
     keypoints2, descriptors2, _ = detect_and_compute(img2, method, max_features, cap_keypoints)
     detected_time = time.perf_counter()
     best_matches, confident_matches = match_descriptors(
-        descriptors1, descriptors2, distance_norm, lowe_ratio=lowe_ratio
+        descriptors1, descriptors2, distance_norm, lowe_ratio=lowe_ratio,
+        use_flann=use_flann, flann_checks=flann_checks
     )
     matched_time = time.perf_counter()
 
@@ -190,7 +198,7 @@ def estimate_homography(
     if len(confident_matches) >= MIN_MATCHES_FOR_TRANSFORM:
         points_img1, points_img2 = get_matched_points(confident_matches, keypoints1, keypoints2)
         homography, inlier_mask = fit_transform_with_ransac(
-            points_img1, points_img2, ransac_threshold, estimate_affine_only
+            points_img1, points_img2, ransac_threshold, estimate_affine_only, ransac_method
         )
 
         if homography is not None and inlier_mask is not None:
@@ -238,16 +246,16 @@ def fit_transform_with_ransac(
     points_img1: np.ndarray,
     points_img2: np.ndarray,
     ransac_threshold: float,
-    affine_only: bool
+    affine_only: bool,
+    method: int = cv2.RANSAC
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     if not affine_only:
-        return cv2.findHomography(points_img1, points_img2, cv2.RANSAC, ransac_threshold)
+        return cv2.findHomography(points_img1, points_img2, method, ransac_threshold)
 
     affine_2x3, inlier_mask = cv2.estimateAffine2D(
-        points_img1, points_img2, method=cv2.RANSAC, ransacReprojThreshold=ransac_threshold
+        points_img1, points_img2, method=method, ransacReprojThreshold=ransac_threshold
     )
     if affine_2x3 is None:
         return None, inlier_mask
 
-    affine_as_homography = np.vstack([affine_2x3, [0.0, 0.0, 1.0]])
-    return affine_as_homography, inlier_mask
+    return affine_to_homography(affine_2x3), inlier_mask

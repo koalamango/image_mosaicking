@@ -20,6 +20,19 @@ FEATHER_EXPONENT = 1.5  # Raises the edge distance to this power for a smoother 
 DIVISION_EPSILON = 1e-5  # Stops divide-by-zero when an image is completely black
 
 
+# Promote a 2x3 affine matrix to the equivalent 3x3 homography
+def affine_to_homography(affine: np.ndarray) -> np.ndarray:
+    return np.vstack([affine, [0.0, 0.0, 1.0]])
+
+
+# How far (in pixels) does the centre of an image of this (height, width) move under the transform?
+def centre_shift(transform: np.ndarray, image_shape: Tuple[int, int]) -> float:
+    height, width = image_shape
+    centre = np.float32([[[width / 2.0, height / 2.0]]])
+    moved_centre = cv2.perspectiveTransform(centre, transform)
+    return float(np.linalg.norm(moved_centre[0, 0] - centre[0, 0]))
+
+
 # Work out how big the canvas needs to be to hold every warped image, and how far to shift
 # everything so that nothing lands at a negative coordinate.
 def compute_canvas_bounds(

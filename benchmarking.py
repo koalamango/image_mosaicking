@@ -1,21 +1,25 @@
 """
 Feature Detection, Blending, and Stitcher Benchmarking
 ---
-This module runs three benchmarks over the project's datasets and writes the
+This module runs five benchmarks over the project's datasets and writes the
 results (CSV, charts, images and a markdown summary) to a benchmarks folder:
 
   features   SIFT vs ORB vs AKAZE on real image pairs
   blending   overwrite vs feather vs multiband blending on identical warped inputs
+  matching   brute force vs FLANN, the ratio-test value and RANSAC options
   stitchers  the custom pipeline vs OpenCV's Stitcher (PANORAMA and SCANS modes)
+  keyframes  video keyframe selection: AKAZE homography vs optical flow (Lucas-Kanade, DIS)
 
 The algorithms under test live in features.py, warping.py and stitcher_pipeline.py;
 this file holds the harness: datasets, timing, metrics, charts and reports.
 """
 
 import argparse
+import contextlib
 import csv
 import dataclasses
 import datetime
+import io
 import math
 import os
 import platform
@@ -32,9 +36,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 import features
+import flow_keyframes
 import stitcher_pipeline
 import warping
-from media_io import load_images_from_folder, load_video, save_keyframe_strip_visual
+from media_io import find_video_file, load_images_from_folder, load_video, resize_image, save_keyframe_strip_visual
 
 DETECTORS = ("SIFT", "ORB", "AKAZE")
 BLEND_METHODS = ("overwrite", "feather", "multiband")
@@ -576,7 +581,8 @@ def run_end_to_end(datasets: Sequence[BenchmarkDataset], runs: int, out_dir: str
         for detector in DETECTORS:
             def run(detector=detector):
                 try:
-                    return stitcher_pipeline.mosaic_images(dataset.images, method=detector), ""
+                    # Plain RANSAC, like the rest of this benchmark, not the pipeline's current default (USAC_DEFAULT)
+                    return mosaic_with_ransac(dataset.images, cv2.RANSAC, 3.5, detector), ""
                 except (RuntimeError, cv2.error, ValueError) as error:
                     return None, str(error).strip().splitlines()[0][:120]
 
@@ -723,6 +729,11 @@ def feature_summary(pairs, rows: Sequence[FeatureRow], e2e_rows: Sequence[EndToE
 
     images = lambda pattern: "\n\n".join(markdown_image(out_dir, f, f) for f in files if os.path.basename(f).startswith(pattern))
     sections = [
+        ("Which RANSAC this benchmark uses", "Every number and image here, including the end-to-end panoramas, uses plain "
+         "RANSAC (`cv2.RANSAC`, 3.5 px). The pipeline itself now defaults to `USAC_DEFAULT` (see the matching benchmark), so "
+         "this benchmark does not describe the pipeline's current behaviour. In particular SIFT looks poor on data_1 here "
+         "because of how plain RANSAC fits its clustered inliers; with `USAC_DEFAULT` the data_1 panoramas for SIFT, ORB and "
+         "AKAZE are almost identical. Read the detector comparison with that in mind."),
         ("How to read this", "\n".join([
             "- **Keypoints / ratio survivors / inliers** form a funnel; a detector can't match what it doesn't detect, "
             "and a low ratio-test survival rate means ambiguous descriptors.",
@@ -748,7 +759,7 @@ def feature_summary(pairs, rows: Sequence[FeatureRow], e2e_rows: Sequence[EndToE
             "its budget across pyramid scales. Keeping the strongest responses can cluster keypoints in high-contrast "
             "areas, which shows up in the coverage metric.",
         ])),
-        ("End-to-end panoramas", markdown_table(e2e_headers, e2e_table) + "\n\n" + images("panorama_")),
+        ("End-to-end panoramas (plain RANSAC, not the pipeline default)", markdown_table(e2e_headers, e2e_table) + "\n\n" + images("panorama_")),
         ("Charts", "\n\n".join(markdown_image(out_dir, os.path.join(out_dir, n), n) for n in
                                ("funnel.png", "stage_time.png", "speed_vs_reliability.png", "consistency.png"))),
         ("Match and keypoint visualisations", images("matches_") + "\n\n" + images("keypoints_")),
@@ -1187,110 +1198,168 @@ def choose_alignment_windows(diff: np.ndarray, texture: np.ndarray, region: np.n
     return windows
 
 
-# Register an OpenCV output onto the custom output, then compare them in the area both cover.
-def align_and_compare(custom: np.ndarray, opencv_out: np.ndarray, dataset: str, mode: str, out_dir: str) -> AlignmentResult:
-    scale_o = min(1.0, ALIGN_MAX_WIDTH / opencv_out.shape[1])
-    scale_c = min(1.0, ALIGN_MAX_WIDTH / custom.shape[1])
-    small_o = cv2.resize(opencv_out, None, fx=scale_o, fy=scale_o, interpolation=cv2.INTER_AREA)
-    small_c = cv2.resize(custom, None, fx=scale_c, fy=scale_c, interpolation=cv2.INTER_AREA)
-    result = features.estimate_homography(small_o, small_c, method="SIFT")
-    if result.H is None or result.num_inliers < MIN_INLIERS:
-        return AlignmentResult("alignment failed", result.num_inliers, result.rmse)
+# Shrink an image so it is at most ALIGN_MAX_WIDTH wide. Returns the small image and the scale applied.
+def shrink_for_alignment(image: np.ndarray) -> Tuple[np.ndarray, float]:
+    scale = min(1.0, ALIGN_MAX_WIDTH / image.shape[1])
+    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA), scale
 
-    to_small_o = np.diag([scale_o, scale_o, 1.0])
-    from_small_c = np.diag([1 / scale_c, 1 / scale_c, 1.0])
-    homography = from_small_c @ result.H @ to_small_o
-    aligned, aligned_mask = warping.warp_image_with_mask(opencv_out, homography, (custom.shape[1], custom.shape[0]))
 
-    # Only pixels where OpenCV's output has content count: its own black borders (e.g. the curved spherical edge) are not image
-    content = cv2.erode(valid_pixels(opencv_out).astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
-    aligned_content = cv2.warpPerspective(content, homography, (custom.shape[1], custom.shape[0]), flags=cv2.INTER_NEAREST)
+# Pixels where the aligned OpenCV output and the custom output both have image content.
+# OpenCV's own black borders (e.g. the curved spherical edge) are not image, so they are excluded.
+def comparison_region(
+    custom: np.ndarray, opencv_out: np.ndarray, aligned_mask: np.ndarray, homography: np.ndarray
+) -> np.ndarray:
+    canvas_size = (custom.shape[1], custom.shape[0])
+    opencv_content = cv2.erode(valid_pixels(opencv_out).astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
+    aligned_content = cv2.warpPerspective(opencv_content, homography, canvas_size, flags=cv2.INTER_NEAREST)
     region = (aligned_mask > 0) & (aligned_content > 0) & valid_pixels(custom)
-    region = cv2.erode(region.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
-    if region.sum() < CROP_SIZE * CROP_SIZE:
-        return AlignmentResult("alignment failed (no overlap)", result.num_inliers, result.rmse)
+    return cv2.erode(region.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
 
-    # Both stitchers apply their own gain compensation, so match the per-channel mean/std inside the region
-    normalised = aligned.astype(np.float32)
+
+# Both stitchers apply their own gain compensation, so match the per-channel mean/std of `image` to `reference`
+# inside the region.
+def match_channel_statistics(image: np.ndarray, reference: np.ndarray, region: np.ndarray) -> np.ndarray:
+    normalised = image.astype(np.float32)
     for channel in range(3):
-        mean_a, std_a = normalised[..., channel][region].mean(), normalised[..., channel][region].std()
-        mean_c, std_c = custom[..., channel][region].mean(), custom[..., channel][region].std()
-        normalised[..., channel] = (normalised[..., channel] - mean_a) * (std_c / max(std_a, 1e-6)) + mean_c
-    normalised = np.clip(normalised, 0, 255).astype(np.uint8)
+        mean_img, std_img = normalised[..., channel][region].mean(), normalised[..., channel][region].std()
+        mean_ref, std_ref = reference[..., channel][region].mean(), reference[..., channel][region].std()
+        normalised[..., channel] = (normalised[..., channel] - mean_img) * (std_ref / max(std_img, 1e-6)) + mean_ref
+    return np.clip(normalised, 0, 255).astype(np.uint8)
 
-    gray_c, gray_a = to_gray_float(custom), to_gray_float(normalised)
-    difference = cv2.GaussianBlur(np.abs(gray_c - gray_a), (0, 0), 2)
-    ssim = float(ssim_map(gray_c, gray_a)[region].mean())
-    texture = cv2.Laplacian(gray_c, cv2.CV_32F) ** 2
-    windows = choose_alignment_windows(difference, texture, region)
-    vmax = max(float(np.percentile(difference[region], 99)), 8.0)
 
+# Save the difference overlay (with the chosen windows outlined) and a strip of close-up crops for each window.
+def save_alignment_visuals(
+    custom: np.ndarray, normalised: np.ndarray, difference: np.ndarray, region: np.ndarray,
+    windows: Sequence[Tuple[str, int, int]], vmax: float, dataset: str, mode: str, out_dir: str
+) -> None:
     faded = cv2.addWeighted(custom, 0.4, np.full_like(custom, 255), 0.6, 0)
     overlay = np.where(region[..., None], cv2.addWeighted(heatmap(difference, vmax), 0.8, faded, 0.2, 0), faded)
     view_scale = min(1.0, 2400 / custom.shape[1])
     view = cv2.resize(overlay, None, fx=view_scale, fy=view_scale, interpolation=cv2.INTER_AREA)
+
     crop_rows = []
+    half = CROP_SIZE // 2
     for number, (kind, x, y) in enumerate(windows, start=1):
-        half = CROP_SIZE // 2
-        cv2.rectangle(view, (int((x - half) * view_scale), int((y - half) * view_scale)),
-                      (int((x + half) * view_scale), int((y + half) * view_scale)), (255, 255, 255), 3)
-        cv2.putText(view, str(number), (int((x - half) * view_scale) + 6, int((y - half) * view_scale) + 28),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+        left, top = int((x - half) * view_scale), int((y - half) * view_scale)
+        right, bottom = int((x + half) * view_scale), int((y + half) * view_scale)
+        cv2.rectangle(view, (left, top), (right, bottom), (255, 255, 255), 3)
+        cv2.putText(view, str(number), (left + 6, top + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
+
         panels = [crop_around(custom, (x, y), CROP_SIZE, 2.0), crop_around(normalised, (x, y), CROP_SIZE, 2.0),
                   heatmap(crop_around(difference, (x, y), CROP_SIZE, 2.0), vmax)]
         panels = [p if p.ndim == 3 else cv2.cvtColor(p, cv2.COLOR_GRAY2BGR) for p in panels]
         names = ["custom", "aligned OpenCV", "difference"]
         crop_rows.append(label(hstack_to_height([label(p, n) for p, n in zip(panels, names)], panels[0].shape[0] + 40),
                                f"#{number} {kind} window at ({x}, {y})"))
+
     save_image(os.path.join(out_dir, f"{dataset}_aligned_diff_{mode}.png"),
                label(view, f"{dataset}: |custom - {mode}| after alignment (scale 0..{vmax:.0f}); crops outlined"))
     if crop_rows:
         save_image(os.path.join(out_dir, f"{dataset}_aligned_crops_{mode}.png"), vstack_to_width(crop_rows, crop_rows[0].shape[1]))
 
-    return AlignmentResult("ok", result.num_inliers, result.rmse, float(region.sum() / max(valid_pixels(custom).sum(), 1) * 100.0), float(np.abs(gray_c - gray_a)[region].mean()), ssim)
+
+# Register an OpenCV output onto the custom output, then compare them in the area both cover.
+def align_and_compare(custom: np.ndarray, opencv_out: np.ndarray, dataset: str, mode: str, out_dir: str) -> AlignmentResult:
+    small_opencv, opencv_scale = shrink_for_alignment(opencv_out)
+    small_custom, custom_scale = shrink_for_alignment(custom)
+    result = features.estimate_homography(small_opencv, small_custom, method="SIFT")
+    if result.H is None or result.num_inliers < MIN_INLIERS:
+        return AlignmentResult("alignment failed", result.num_inliers, result.rmse)
+
+    # Registration ran on the shrunken images, so convert the homography back to full-size pixel coordinates
+    to_small_opencv = np.diag([opencv_scale, opencv_scale, 1.0])
+    from_small_custom = np.diag([1 / custom_scale, 1 / custom_scale, 1.0])
+    homography = from_small_custom @ result.H @ to_small_opencv
+    aligned, aligned_mask = warping.warp_image_with_mask(opencv_out, homography, (custom.shape[1], custom.shape[0]))
+
+    region = comparison_region(custom, opencv_out, aligned_mask, homography)
+    if region.sum() < CROP_SIZE * CROP_SIZE:
+        return AlignmentResult("alignment failed (no overlap)", result.num_inliers, result.rmse)
+
+    normalised = match_channel_statistics(aligned, custom, region)
+    gray_custom, gray_aligned = to_gray_float(custom), to_gray_float(normalised)
+    difference = cv2.GaussianBlur(np.abs(gray_custom - gray_aligned), (0, 0), 2)
+    texture = cv2.Laplacian(gray_custom, cv2.CV_32F) ** 2
+    windows = choose_alignment_windows(difference, texture, region)
+    vmax = max(float(np.percentile(difference[region], 99)), 8.0)
+    save_alignment_visuals(custom, normalised, difference, region, windows, vmax, dataset, mode, out_dir)
+
+    region_pct = float(region.sum() / max(valid_pixels(custom).sum(), 1) * 100.0)
+    mean_abs_diff = float(np.abs(gray_custom - gray_aligned)[region].mean())
+    ssim = float(ssim_map(gray_custom, gray_aligned)[region].mean())
+    return AlignmentResult("ok", result.num_inliers, result.rmse, region_pct, mean_abs_diff, ssim)
 
 
-def run_stitchers_dataset(dataset: BenchmarkDataset, runs: int, out_dir: str) -> List[StitcherRow]:
-    print(f"  stitchers {dataset.name} ({len(dataset.images)} images)")
-    outputs: Dict[str, Tuple[str, Optional[np.ndarray], Timing]] = {}
+# Each stitcher's outcome on one dataset: status, panorama (None on failure) and timing
+StitcherOutput = Tuple[str, Optional[np.ndarray], Timing]
+
+
+def run_all_stitchers(dataset: BenchmarkDataset, runs: int, out_dir: str) -> Dict[str, StitcherOutput]:
     runners = {"custom": lambda: run_custom(dataset)}
     runners.update({mode: (lambda m=cv: run_opencv(dataset, m)) for mode, cv in OPENCV_MODES.items()})
+
+    outputs = {}
     for name, runner in runners.items():
         (status, panorama), timing = measure(runner, runs)
         outputs[name] = (status, panorama, timing)
         print(f"    {name}: {status}, {timing.median_ms:.0f} ms")
         if panorama is not None:
             save_image(os.path.join(out_dir, f"{dataset.name}_{name}.png"), panorama)
+    return outputs
 
-    if dataset.is_video:
-        save_keyframe_strip_visual(dataset.images, os.path.join(out_dir, f"{dataset.name}_keyframes.png"))
 
+def save_stitcher_comparison(dataset_name: str, outputs: Dict[str, StitcherOutput], out_dir: str) -> None:
     panels = []
     for name, (status, panorama, timing) in outputs.items():
         caption = f"{name}: {timing.median_ms / 1000:.1f}s, {status}"
-        panels.append(label(resize_to_height(panorama, 600), caption) if panorama is not None
-                      else label(placeholder(600, status), caption))
-    save_image(os.path.join(out_dir, f"{dataset.name}_comparison.png"), hstack_to_height(panels, panels[0].shape[0]))
+        image = resize_to_height(panorama, 600) if panorama is not None else placeholder(600, status)
+        panels.append(label(image, caption))
+    save_image(os.path.join(out_dir, f"{dataset_name}_comparison.png"), hstack_to_height(panels, panels[0].shape[0]))
 
-    rows = []
-    custom_output = outputs["custom"][1]
-    for name, (status, panorama, timing) in outputs.items():
-        registration, compositing = opencv_resolutions(OPENCV_MODES[name]) if name in OPENCV_MODES else (float("nan"),) * 2
-        alignment = AlignmentResult("n/a")
-        if name in OPENCV_MODES and panorama is not None and custom_output is not None:
-            alignment = align_and_compare(custom_output, panorama, dataset.name, name, out_dir)
-            print(f"    alignment {name}: {alignment.status}, SSIM {fmt(alignment.ssim)}")
-        elif name in OPENCV_MODES:
-            alignment = AlignmentResult("skipped (no output to compare)")
-        height, width = panorama.shape[:2] if panorama is not None else (0, 0)
-        rows.append(StitcherRow(
-            dataset.name, name, status, timing.median_ms, timing.min_ms, timing.max_ms, width, height,
-            coverage_percent(panorama) if panorama is not None else float("nan"),
-            comparable_sharpness(panorama) if panorama is not None else float("nan"),
-            registration, compositing, alignment.status, alignment.inliers, alignment.rmse, alignment.region_pct,
-            alignment.mean_abs_diff, alignment.ssim
-        ))
-    return rows
+
+# How well an OpenCV panorama lines up with the custom one. Not applicable to the custom output itself.
+def compare_with_custom(
+    name: str, panorama: Optional[np.ndarray], custom_output: Optional[np.ndarray], dataset_name: str, out_dir: str
+) -> AlignmentResult:
+    if name not in OPENCV_MODES:
+        return AlignmentResult("n/a")
+    if panorama is None or custom_output is None:
+        return AlignmentResult("skipped (no output to compare)")
+
+    alignment = align_and_compare(custom_output, panorama, dataset_name, name, out_dir)
+    print(f"    alignment {name}: {alignment.status}, SSIM {fmt(alignment.ssim)}")
+    return alignment
+
+
+def make_stitcher_row(
+    dataset_name: str, name: str, output: StitcherOutput, alignment: AlignmentResult
+) -> StitcherRow:
+    status, panorama, timing = output
+    registration, compositing = opencv_resolutions(OPENCV_MODES[name]) if name in OPENCV_MODES else (float("nan"),) * 2
+    height, width = panorama.shape[:2] if panorama is not None else (0, 0)
+    coverage = coverage_percent(panorama) if panorama is not None else float("nan")
+    sharpness = comparable_sharpness(panorama) if panorama is not None else float("nan")
+    return StitcherRow(
+        dataset_name, name, status, timing.median_ms, timing.min_ms, timing.max_ms, width, height,
+        coverage, sharpness, registration, compositing, alignment.status, alignment.inliers, alignment.rmse,
+        alignment.region_pct, alignment.mean_abs_diff, alignment.ssim
+    )
+
+
+def run_stitchers_dataset(dataset: BenchmarkDataset, runs: int, out_dir: str) -> List[StitcherRow]:
+    print(f"  stitchers {dataset.name} ({len(dataset.images)} images)")
+    outputs = run_all_stitchers(dataset, runs, out_dir)
+
+    if dataset.is_video:
+        save_keyframe_strip_visual(dataset.images, os.path.join(out_dir, f"{dataset.name}_keyframes.png"))
+    save_stitcher_comparison(dataset.name, outputs, out_dir)
+
+    custom_panorama = outputs["custom"][1]
+    return [
+        make_stitcher_row(dataset.name, name, output,
+                          compare_with_custom(name, output[1], custom_panorama, dataset.name, out_dir))
+        for name, output in outputs.items()
+    ]
 
 
 def stitcher_charts(rows: Sequence[StitcherRow], dataset_names: Sequence[str], out_dir: str) -> None:
@@ -1384,12 +1453,1150 @@ def run_stitchers_benchmark(datasets: Sequence[BenchmarkDataset], runs: int, out
 
 
 # ---------------------------------------------------------------------------
+# Benchmark 4: matching stage (brute force vs FLANN, ratio sweep, RANSAC options)
+# ---------------------------------------------------------------------------
+
+# SIFT and ORB were dropped after the first full run: no matching option clearly improved either of them.
+MATCHING_DETECTORS = (stitcher_pipeline.DEFAULT_DETECTOR,)
+MATCH_RATIOS = (0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90)
+BASELINE_RATIO = 0.75
+BASELINE_RANSAC = "RANSAC@3.5"
+RESCORE_THRESHOLD_PX = 3.5  # Every homography is re-scored against its survivors at this common threshold
+FLANN_CHECKS = (50, 150)
+FLANN_BUDGETS = (500, 1000, 3000)
+RANSAC_CONFIGS = [  # (name, cv2 method, reprojection threshold)
+    (BASELINE_RANSAC, cv2.RANSAC, 3.5), ("RANSAC@2.0", cv2.RANSAC, 2.0), ("RANSAC@5.0", cv2.RANSAC, 5.0),
+    ("LMEDS", cv2.LMEDS, 3.5), ("RHO@3.5", cv2.RHO, 3.5),
+    ("USAC_DEFAULT@3.5", cv2.USAC_DEFAULT, 3.5), ("USAC_ACCURATE@3.5", cv2.USAC_ACCURATE, 3.5),
+    ("USAC_MAGSAC@3.5", cv2.USAC_MAGSAC, 3.5), ("USAC_MAGSAC@2.0", cv2.USAC_MAGSAC, 2.0),
+    ("USAC_MAGSAC@5.0", cv2.USAC_MAGSAC, 5.0),
+]
+BOOTSTRAP_BATCHES = 6
+BOOTSTRAP_BATCH_SIZE = 8
+BOOTSTRAP_FRACTION = 0.8
+BOOTSTRAP_SEED = 0
+
+# A difference only counts if it exceeds both the noise and this practical minimum: ("rel", fraction) or ("abs", px)
+PRACTICAL_COUNT, PRACTICAL_TIME, PRACTICAL_PX = ("rel", 0.10), ("rel", 0.20), ("abs", 1.0)
+
+NAN = float("nan")
+
+
+@dataclass
+class MatchingRow:
+    benchmark: str  # flann, ratio or ransac
+    pair: str
+    detector: str
+    config: str
+    variant: str = ""  # Descriptor budget for the FLANN benchmark
+    descriptors: int = 0  # Mean descriptors per image
+    survivors: int = 0
+    correct: int = 0  # Survivors that reproject within 3.5px of the reference homography
+    precision_pct: float = NAN
+    rescored_inliers: int = 0
+    coverage_pct: float = NAN
+    fb_drift_px: float = NAN
+    stability_px: float = NAN  # Bootstrap spread of A's projected corners
+    stability_noise_px: float = NAN  # Interquartile range of the stability estimate across bootstrap batches
+    fb_drift_noise_px: float = NAN  # The same for forward/backward drift (refitting both directions on resamples)
+    bootstrap_failures: int = 0
+    time_ms: float = NAN
+    time_min_ms: float = NAN
+    time_max_ms: float = NAN
+    recovered_pct: float = NAN  # FLANN only: share of brute force's survivors that it also finds
+    extra_pct: float = NAN  # FLANN only: share of its survivors that brute force doesn't have
+
+
+@dataclass
+class MatchingContext:
+    pair: ImagePair
+    detector: str
+    kp_a: tuple
+    kp_b: tuple
+    desc_a: np.ndarray
+    desc_b: np.ndarray
+    norm: int
+    knn_ab: list  # Brute-force 2-nearest-neighbour candidates A->B and B->A, computed once
+    knn_ba: list
+    ref_h: np.ndarray  # Reference homography from the pipeline's default settings
+    affine: bool = False  # Fit affine transforms instead of homographies (the video pipeline does)
+
+
+def knn_candidates(desc_query, desc_train, norm: int) -> list:
+    if not features.has_enough_descriptors(desc_query, desc_train):
+        return []
+    return list(features.create_matcher(norm).knnMatch(desc_query, desc_train, k=2))
+
+
+def survivors_at(candidates: list, ratio: float) -> list:
+    return features.apply_ratio_test(candidates, ratio)[1]
+
+
+def reprojection_errors(points_a: np.ndarray, points_b: np.ndarray, homography: np.ndarray) -> np.ndarray:
+    predicted = cv2.perspectiveTransform(points_a.reshape(-1, 1, 2).astype(np.float32), homography).reshape(-1, 2)
+    return np.linalg.norm(predicted - points_b, axis=1)
+
+
+# With affine=True the fit is an affine transform (returned as a 3x3 matrix), as the video pipeline uses.
+def fit_homography(points_a: np.ndarray, points_b: np.ndarray, method: int, threshold: float,
+                   affine: bool = False) -> Optional[np.ndarray]:
+    if len(points_a) < features.MIN_MATCHES_FOR_TRANSFORM:
+        return None
+    try:
+        homography, _ = features.fit_transform_with_ransac(points_a, points_b, threshold, affine, method)
+    except cv2.error:
+        return None
+    return homography
+
+
+def build_matching_context(pair: ImagePair, detector: str, affine: bool = False) -> Optional[MatchingContext]:
+    kp_a, desc_a, norm = features.detect_and_compute(pair.img_a, detector, DEFAULT_BUDGET)
+    kp_b, desc_b, _ = features.detect_and_compute(pair.img_b, detector, DEFAULT_BUDGET)
+    knn_ab, knn_ba = knn_candidates(desc_a, desc_b, norm), knn_candidates(desc_b, desc_a, norm)
+    survivors = survivors_at(knn_ab, BASELINE_RATIO)
+    points = features.get_matched_points(survivors, kp_a, kp_b) if survivors else None
+    reference = fit_homography(*points, cv2.RANSAC, 3.5, affine) if points else None
+    if reference is None:
+        print(f"  [matching] No reference homography for {pair.pair_id} {detector}; skipping")
+        return None
+    return MatchingContext(pair, detector, kp_a, kp_b, desc_a, desc_b, norm, knn_ab, knn_ba, reference, affine)
+
+
+def correct_count(survivors: list, kp_a, kp_b, reference: np.ndarray) -> int:
+    if not survivors:
+        return 0
+    points_a, points_b = features.get_matched_points(survivors, kp_a, kp_b)
+    return int((reprojection_errors(points_a, points_b, reference) <= RESCORE_THRESHOLD_PX).sum())
+
+
+def grid_coverage_percent(points: np.ndarray, shape: Tuple[int, int]) -> float:
+    grid = np.zeros((COVERAGE_GRID, COVERAGE_GRID), bool)
+    height, width = shape
+    for x, y in points:
+        grid[min(int(y / height * COVERAGE_GRID), COVERAGE_GRID - 1), min(int(x / width * COVERAGE_GRID), COVERAGE_GRID - 1)] = True
+    return float(grid.mean() * 100.0)
+
+
+@dataclass
+class Downstream:
+    rescored_inliers: int = 0
+    coverage_pct: float = NAN
+    fb_drift_px: float = NAN
+
+
+# What the survivors give downstream: the homography fitted with `method`, re-scored at a common threshold, and the
+# forward/backward drift of that fit.
+def downstream_metrics(img_a, kp_a, kp_b, survivors_ab: list, survivors_ba: list, method: int, threshold: float,
+                       affine: bool = False) -> Downstream:
+    if len(survivors_ab) < features.MIN_MATCHES_FOR_TRANSFORM:
+        return Downstream()
+    points_a, points_b = features.get_matched_points(survivors_ab, kp_a, kp_b)
+    forward = fit_homography(points_a, points_b, method, threshold, affine)
+    if forward is None:
+        return Downstream()
+    inliers = reprojection_errors(points_a, points_b, forward) <= RESCORE_THRESHOLD_PX
+    backward = None
+    if len(survivors_ba) >= features.MIN_MATCHES_FOR_TRANSFORM:
+        back_b, back_a = features.get_matched_points(survivors_ba, kp_b, kp_a)
+        backward = fit_homography(back_b, back_a, method, threshold, affine)
+    return Downstream(int(inliers.sum()), grid_coverage_percent(points_a[inliers], img_a.shape[:2]),
+                      forward_backward_drift(img_a, forward, backward))
+
+
+@dataclass
+class Bootstrap:
+    stability_px: float = NAN
+    stability_noise_px: float = NAN
+    drift_noise_px: float = NAN
+    failures: int = 0
+
+
+# How much does the fitted homography move when 20% of the matches are left out? Measured as the spread of A's four
+# projected corners over repeated resamples (both directions are refitted, which also gives a spread for the
+# forward/backward drift). The resamples are split into batches, so the variation between batches gives a noise estimate.
+# cv2.findHomography itself is deterministic, so simply repeating it would show nothing.
+def bootstrap_estimates(img_a, kp_a, kp_b, survivors_ab: list, survivors_ba: list, method: int, threshold: float,
+                        affine: bool = False) -> Bootstrap:
+    minimum = 2 * features.MIN_MATCHES_FOR_TRANSFORM
+    if len(survivors_ab) < minimum or len(survivors_ba) < minimum:
+        return Bootstrap()
+    forward_a, forward_b = features.get_matched_points(survivors_ab, kp_a, kp_b)
+    back_b, back_a = features.get_matched_points(survivors_ba, kp_b, kp_a)
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    sizes = (int(len(survivors_ab) * BOOTSTRAP_FRACTION), int(len(survivors_ba) * BOOTSTRAP_FRACTION))
+    stability_batches, drift_batches, failures = [], [], 0
+    for _ in range(BOOTSTRAP_BATCHES):
+        corners, drifts = [], []
+        for _ in range(BOOTSTRAP_BATCH_SIZE):
+            chosen_ab = rng.choice(len(survivors_ab), sizes[0], replace=False)
+            chosen_ba = rng.choice(len(survivors_ba), sizes[1], replace=False)
+            forward = fit_homography(forward_a[chosen_ab], forward_b[chosen_ab], method, threshold, affine)
+            backward = fit_homography(back_b[chosen_ba], back_a[chosen_ba], method, threshold, affine)
+            projected = warping.project_image_corners(img_a.shape[:2], forward) if forward is not None else None
+            if projected is None or not np.isfinite(projected).all():
+                failures += 1
+                continue
+            corners.append(projected)
+            drift = forward_backward_drift(img_a, forward, backward)
+            if np.isfinite(drift):
+                drifts.append(drift)
+        if len(corners) >= 3:
+            stability_batches.append(float(np.mean(np.sqrt(np.stack(corners).var(axis=0).sum(axis=1)))))
+        if len(drifts) >= 3:
+            drift_batches.append(float(np.median(drifts)))
+
+    def iqr(values):
+        return float(np.subtract(*np.percentile(values, [75, 25]))) if len(values) >= 2 else NAN
+
+    return Bootstrap(float(np.median(stability_batches)) if stability_batches else NAN, iqr(stability_batches),
+                     iqr(drift_batches), failures)
+
+
+def estimation_row(benchmark: str, ctx: MatchingContext, config: str, ratio: float, method: int, threshold: float,
+                   runs: int) -> MatchingRow:
+    survivors_ab, survivors_ba = survivors_at(ctx.knn_ab, ratio), survivors_at(ctx.knn_ba, ratio)
+    downstream = downstream_metrics(ctx.pair.img_a, ctx.kp_a, ctx.kp_b, survivors_ab, survivors_ba, method, threshold, ctx.affine)
+    boot = bootstrap_estimates(ctx.pair.img_a, ctx.kp_a, ctx.kp_b, survivors_ab, survivors_ba, method, threshold, ctx.affine)
+    correct = correct_count(survivors_ab, ctx.kp_a, ctx.kp_b, ctx.ref_h)
+    time_row = (NAN, NAN, NAN)
+    if len(survivors_ab) >= features.MIN_MATCHES_FOR_TRANSFORM:
+        points_a, points_b = features.get_matched_points(survivors_ab, ctx.kp_a, ctx.kp_b)
+        _, timing = measure(lambda: fit_homography(points_a, points_b, method, threshold, ctx.affine), runs)
+        time_row = (timing.median_ms, timing.min_ms, timing.max_ms)
+    return MatchingRow(
+        benchmark, ctx.pair.pair_id, ctx.detector, config, "", (len(ctx.kp_a) + len(ctx.kp_b)) // 2,
+        len(survivors_ab), correct, correct / len(survivors_ab) * 100.0 if survivors_ab else NAN,
+        downstream.rescored_inliers, downstream.coverage_pct, downstream.fb_drift_px, boot.stability_px,
+        boot.stability_noise_px, boot.drift_noise_px, boot.failures, *time_row
+    )
+
+
+def run_ratio_benchmark(contexts: Sequence[MatchingContext], runs: int) -> List[MatchingRow]:
+    rows = []
+    for ctx in contexts:
+        for ratio in MATCH_RATIOS:
+            rows.append(estimation_row("ratio", ctx, f"{ratio:.2f}", ratio, cv2.RANSAC, 3.5, runs))
+        print(f"  ratio sweep {ctx.pair.pair_id} {ctx.detector}")
+    return rows
+
+
+def run_ransac_benchmark(contexts: Sequence[MatchingContext], runs: int) -> List[MatchingRow]:
+    rows = []
+    for ctx in contexts:
+        for name, method, threshold in RANSAC_CONFIGS:
+            rows.append(estimation_row("ransac", ctx, name, BASELINE_RATIO, method, threshold, runs))
+        print(f"  ransac options {ctx.pair.pair_id} {ctx.detector}")
+    return rows
+
+
+VIDEO_RANSAC_CONFIGS = [  # The affine fit accepts these methods (not RHO)
+    (BASELINE_RANSAC, cv2.RANSAC, 3.5), ("LMEDS", cv2.LMEDS, 3.5), ("USAC_DEFAULT@3.5", cv2.USAC_DEFAULT, 3.5),
+    ("USAC_ACCURATE@3.5", cv2.USAC_ACCURATE, 3.5), ("USAC_MAGSAC@3.5", cv2.USAC_MAGSAC, 3.5),
+]
+
+
+def video_pairs(dataset: BenchmarkDataset) -> List[ImagePair]:
+    imgs = dataset.images
+    return [ImagePair(f"{dataset.name}_kf{i:02d}-kf{i + 1:02d}", dataset.name, f"video keyframes {i}-{i + 1}", imgs[i], imgs[i + 1])
+            for i in range(len(imgs) - 1)]
+
+
+# The video pipeline fits affine transforms between consecutive keyframes, so this is the RANSAC comparison on that path.
+def run_video_ransac_benchmark(contexts: Sequence[MatchingContext], runs: int) -> List[MatchingRow]:
+    rows = []
+    for ctx in contexts:
+        for name, method, threshold in VIDEO_RANSAC_CONFIGS:
+            rows.append(estimation_row("video_ransac", ctx, name, BASELINE_RATIO, method, threshold, runs))
+        print(f"  video ransac {ctx.pair.pair_id}")
+    return rows
+
+
+def run_flann_benchmark(contexts: Sequence[MatchingContext], runs: int) -> List[MatchingRow]:
+    matchers = [("BF", False, 0)] + [(f"FLANN-{checks}", True, checks) for checks in FLANN_CHECKS]
+    rows = []
+    for ctx in contexts:
+        img_a, img_b = ctx.pair.img_a, ctx.pair.img_b
+        variants = [(str(budget), features.detect_and_compute(img_a, ctx.detector, budget, True),
+                     features.detect_and_compute(img_b, ctx.detector, budget, True)) for budget in FLANN_BUDGETS]
+        if len(ctx.kp_a) > DEFAULT_BUDGET * 1.05:  # Detectors without a keypoint limit (AKAZE) have a larger natural count
+            variants.append(("default", (ctx.kp_a, ctx.desc_a, ctx.norm), (ctx.kp_b, ctx.desc_b, ctx.norm)))
+        for variant, (kp_a, desc_a, norm), (kp_b, desc_b, _) in variants:
+            reference_set, per_matcher = None, []
+            for name, use_flann, checks in matchers:
+                result, timing = measure(
+                    lambda: features.match_descriptors(desc_a, desc_b, norm, BASELINE_RATIO, use_flann, checks), runs)
+                survivors = result[1]
+                found = {(m.queryIdx, m.trainIdx) for m in survivors}
+                if name == "BF":
+                    reference_set = found
+                backward = features.match_descriptors(desc_b, desc_a, norm, BASELINE_RATIO, use_flann, checks)[1]
+                downstream = downstream_metrics(img_a, kp_a, kp_b, survivors, backward, cv2.RANSAC, 3.5)
+                correct = correct_count(survivors, kp_a, kp_b, ctx.ref_h)
+                per_matcher.append(MatchingRow(
+                    "flann", ctx.pair.pair_id, ctx.detector, name, variant, (len(kp_a) + len(kp_b)) // 2, len(survivors),
+                    correct, correct / len(survivors) * 100.0 if survivors else NAN, downstream.rescored_inliers,
+                    downstream.coverage_pct, downstream.fb_drift_px, NAN, NAN, NAN, 0,
+                    timing.median_ms, timing.min_ms, timing.max_ms,
+                    len(found & reference_set) / max(len(reference_set), 1) * 100.0,
+                    len(found - reference_set) / max(len(found), 1) * 100.0))
+            rows += per_matcher
+        print(f"  flann {ctx.pair.pair_id} {ctx.detector}")
+    return rows
+
+
+# ---- Verdicts -------------------------------------------------------------
+
+# +1 if the option is clearly better than the baseline on this metric, -1 if clearly worse, 0 if within the noise or the
+# practical minimum, None if it can't be judged.
+def metric_status(baseline: float, option: float, lower_is_better: bool, practical: Tuple[str, float],
+                  noise: float = 0.0) -> Optional[int]:
+    if not (np.isfinite(baseline) and np.isfinite(option)):
+        return None
+    kind, size = practical
+    threshold = max(size * abs(baseline) if kind == "rel" else size, noise if np.isfinite(noise) else 0.0)
+    improvement = baseline - option if lower_is_better else option - baseline
+    return 1 if improvement > threshold else -1 if improvement < -threshold else 0
+
+
+# CLEAR needs at least two pairs improving (or worsening) and none going the other way; conflicting evidence is MIXED.
+def combine_statuses(per_pair: Sequence[Sequence[Optional[int]]]) -> str:
+    better = worse = conflicted = 0
+    for statuses in per_pair:
+        known = [s for s in statuses if s is not None]
+        if 1 in known and -1 in known:
+            conflicted += 1
+        elif 1 in known:
+            better += 1
+        elif -1 in known:
+            worse += 1
+    if conflicted or (better and worse):
+        return "MIXED"
+    if better >= 2:
+        return "CLEAR (better)"
+    if worse >= 2:
+        return "CLEAR (worse)"
+    return "SMALL"
+
+
+def index_rows(rows: Sequence[MatchingRow], benchmark: str, detector: str, config: str, variant: str = "") -> Dict[str, MatchingRow]:
+    return {r.pair: r for r in rows if r.benchmark == benchmark and r.detector == detector and r.config == config
+            and r.variant == variant}
+
+
+# metrics: (attribute, lower_is_better, practical minimum, noise function of the baseline row)
+def compare_configs(base: Dict[str, MatchingRow], option: Dict[str, MatchingRow], metrics) -> str:
+    per_pair = []
+    for pair, base_row in base.items():
+        if pair in option:
+            per_pair.append([metric_status(getattr(base_row, attribute), getattr(option[pair], attribute), lower,
+                                           practical, noise(base_row) if noise else 0.0)
+                             for attribute, lower, practical, noise in metrics])
+    return combine_statuses(per_pair)
+
+
+# How many pairs the option beats / loses to / ties with the baseline on, for benchmarks with many pairs.
+def pair_tally(base: Dict[str, MatchingRow], option: Dict[str, MatchingRow], metrics) -> str:
+    better = worse = same = 0
+    for pair, base_row in base.items():
+        if pair not in option:
+            continue
+        known = [x for x in (metric_status(getattr(base_row, a), getattr(option[pair], a), lower, practical,
+                                           noise(base_row) if noise else 0.0) for a, lower, practical, noise in metrics)
+                 if x is not None]
+        better += 1 in known and -1 not in known
+        worse += -1 in known and 1 not in known
+        same += not known or (1 not in known and -1 not in known) or (1 in known and -1 in known)
+    return f"{better} / {worse} / {same}"
+
+
+STABILITY_METRICS = [
+    ("stability_px", True, PRACTICAL_PX, lambda row: row.stability_noise_px),
+    ("fb_drift_px", True, PRACTICAL_PX, lambda row: row.fb_drift_noise_px),
+]
+FLANN_METRICS = [
+    ("time_ms", True, PRACTICAL_TIME, lambda row: row.time_max_ms - row.time_min_ms),
+    ("correct", False, PRACTICAL_COUNT, None),
+]
+
+
+def median_of(rows: Sequence[MatchingRow], attribute: str) -> float:
+    values = [getattr(r, attribute) for r in rows if np.isfinite(getattr(r, attribute))]
+    return float(np.median(values)) if values else NAN
+
+
+# Ratios that can't be told apart from the current one: the unbroken run of ratios around 0.75 whose verdict against it is
+# SMALL. Also returns every ratio that is clearly better than 0.75, best first.
+def ratio_plateau(rows: Sequence[MatchingRow], detector: str) -> Tuple[List[str], List[str]]:
+    base = index_rows(rows, "ratio", detector, f"{BASELINE_RATIO:.2f}")
+    verdicts = {f"{r:.2f}": "baseline" if r == BASELINE_RATIO else
+                compare_configs(base, index_rows(rows, "ratio", detector, f"{r:.2f}"), STABILITY_METRICS)
+                for r in MATCH_RATIOS}
+    ordered = [f"{r:.2f}" for r in MATCH_RATIOS]
+    centre = ordered.index(f"{BASELINE_RATIO:.2f}")
+    low = high = centre
+    while low > 0 and verdicts[ordered[low - 1]] == "SMALL":
+        low -= 1
+    while high < len(ordered) - 1 and verdicts[ordered[high + 1]] == "SMALL":
+        high += 1
+    better = sorted((c for c, v in verdicts.items() if v == "CLEAR (better)"),
+                    key=lambda c: median_of(per_pair_median([x for x in rows if x.benchmark == "ratio"],
+                                                            detector=detector, config=c), "stability_px"))
+    return ordered[low:high + 1], better
+
+
+def plateau_text(plateau: Sequence[str]) -> str:
+    return f"{min(plateau)}-{max(plateau)}" if len(plateau) > 1 else "no neighbouring ratio"
+
+
+def matching_decisions(rows: Sequence[MatchingRow]) -> List[List[str]]:
+    decisions = []
+    for detector in MATCHING_DETECTORS:
+        base = index_rows(rows, "flann", detector, "BF", "default") or index_rows(rows, "flann", detector, "BF", "3000")
+        variant = "default" if index_rows(rows, "flann", detector, "BF", "default") else "3000"
+        outcomes = {f"FLANN-{c}": compare_configs(base, index_rows(rows, "flann", detector, f"FLANN-{c}", variant), FLANN_METRICS)
+                    for c in FLANN_CHECKS}
+        winners = [c for c, v in outcomes.items() if v == "CLEAR (better)"]
+        decisions.append(["Brute force vs FLANN", detector, "; ".join(f"{c}: {v}" for c, v in outcomes.items()),
+                          f"switch to {winners[0]}" if winners else "keep brute force"])
+
+        plateau, better = ratio_plateau(rows, detector)
+        decisions.append(["Ratio sweep", detector,
+                          f"indistinguishable from 0.75: {plateau_text(plateau)}; clearly better: {', '.join(better) or 'none'}",
+                          f"use {better[0]}" if better else "keep 0.75"])
+
+        for benchmark, label_text, configs in (("ransac", "RANSAC options (images)", RANSAC_CONFIGS),
+                                               ("video_ransac", "RANSAC options (video, affine)", VIDEO_RANSAC_CONFIGS)):
+            base = index_rows(rows, benchmark, detector, BASELINE_RANSAC)
+            if not base:
+                continue
+            outcomes = {name: compare_configs(base, index_rows(rows, benchmark, detector, name), STABILITY_METRICS)
+                        for name, _, _ in configs[1:]}
+            winners = sorted((n for n, v in outcomes.items() if v == "CLEAR (better)"),
+                             key=lambda n: median_of([r for r in rows if r.benchmark == benchmark and r.detector == detector
+                                                      and r.config == n], "stability_px"))
+            counts = {v: sum(1 for x in outcomes.values() if x == v) for v in set(outcomes.values())}
+            decisions.append([label_text, detector, ", ".join(f"{n} {v}" for v, n in sorted((v, c) for v, c in counts.items())),
+                              f"switch to {winners[0]}" if winners else f"keep {BASELINE_RANSAC}"])
+    return decisions
+
+
+# ---- Visual demonstration of the RANSAC options ----------------------------
+
+DEMO_CONFIGS = (BASELINE_RANSAC, "USAC_DEFAULT@3.5", "USAC_MAGSAC@3.5")  # Previous default, the winner (now the pipeline default), and a contrast
+DEMO_BOOTSTRAPS = 30
+
+
+def ransac_settings(config: str) -> Tuple[int, float]:
+    return next((method, threshold) for name, method, threshold in RANSAC_CONFIGS if name == config)
+
+
+def bootstrap_homographies(ctx: MatchingContext, method: int, threshold: float) -> List[np.ndarray]:
+    survivors = survivors_at(ctx.knn_ab, BASELINE_RATIO)
+    points_a, points_b = features.get_matched_points(survivors, ctx.kp_a, ctx.kp_b)
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    sample_size = int(len(survivors) * BOOTSTRAP_FRACTION)
+    fits = (fit_homography(points_a[chosen], points_b[chosen], method, threshold)
+            for chosen in (rng.choice(len(survivors), sample_size, replace=False) for _ in range(DEMO_BOOTSTRAPS)))
+    return [h for h in fits if h is not None]
+
+
+def full_fit(ctx: MatchingContext, method: int, threshold: float) -> Optional[np.ndarray]:
+    survivors = survivors_at(ctx.knn_ab, BASELINE_RATIO)
+    return fit_homography(*features.get_matched_points(survivors, ctx.kp_a, ctx.kp_b), method, threshold)
+
+
+# A's four corners as projected by the full fit (bold) and by 30 resamples that each leave out 20% of the matches
+# (faint). Tight outlines mean the matches pin the homography down; scattered ones mean it is unstable.
+def stability_figure(ctx: MatchingContext, rows: Sequence[MatchingRow], path: str) -> None:
+    height, width = ctx.pair.img_b.shape[:2]
+    quads = {}
+    for config in DEMO_CONFIGS:
+        method, threshold = ransac_settings(config)
+        fits = bootstrap_homographies(ctx, method, threshold)
+        full = full_fit(ctx, method, threshold)
+        quads[config] = (full, [warping.project_image_corners(ctx.pair.img_a.shape[:2], h) for h in fits])
+    all_points = np.vstack([q for _, qs in quads.values() for q in qs if np.isfinite(q).all()] or [np.zeros((1, 2))])
+    limit_x, limit_y = 2.0 * width, 2.0 * height  # Wild outliers are clipped to a window around B so the scatter is readable
+    x_low, x_high = np.clip(np.percentile(all_points[:, 0], [2, 98]), -limit_x, limit_x + width)
+    y_low, y_high = np.clip(np.percentile(all_points[:, 1], [2, 98]), -limit_y, limit_y + height)
+    x_low, x_high = min(x_low, 0) - 0.1 * width, max(x_high, width) + 0.1 * width
+    y_low, y_high = min(y_low, 0) - 0.1 * height, max(y_high, height) + 0.1 * height
+
+    fig, axes = plt.subplots(1, len(DEMO_CONFIGS), figsize=(5.2 * len(DEMO_CONFIGS), 4.6), squeeze=False)
+    for ax, config in zip(axes[0], DEMO_CONFIGS):
+        full, resampled = quads[config]
+        ax.add_patch(plt.Rectangle((0, 0), width, height, fill=False, edgecolor="grey", linestyle="--", label="image B"))
+        for quad in resampled:
+            ax.add_patch(plt.Polygon(quad, fill=False, edgecolor="#D55E00", alpha=0.25, linewidth=1))
+        if full is not None:
+            ax.add_patch(plt.Polygon(warping.project_image_corners(ctx.pair.img_a.shape[:2], full), fill=False,
+                                     edgecolor="#0072B2", linewidth=2.2, label="full fit"))
+        ax.plot([], [], color="#D55E00", alpha=0.6, label="20% resamples")
+        ax.set_xlim(x_low, x_high)
+        ax.set_ylim(y_high, y_low)
+        ax.set_aspect("equal")
+        row = index_rows(rows, "ransac", ctx.detector, config).get(ctx.pair.pair_id)
+        ax.set_title(f"{config}\nstability {fmt(row.stability_px, 1) if row else 'n/a'} px", fontsize=10)
+        ax.legend(fontsize=7, loc="lower right")
+    fig.suptitle(f"Where image A's corners land in image B's frame: {ctx.pair.description} ({ctx.detector})", fontsize=11)
+    save_figure(fig, path)
+
+
+# The pipeline with only the RANSAC method swapped: the same detector, anchor, warping, gain compensation and multiband
+# blending as mosaic_images, but chaining homographies fitted with `method`. (stitcher_pipeline.py is left unchanged.)
+def mosaic_with_ransac(imgs: List[np.ndarray], method: int, threshold: float,
+                       detector: str = stitcher_pipeline.DEFAULT_DETECTOR) -> np.ndarray:
+    anchor = stitcher_pipeline.choose_anchor_index(len(imgs), "center")
+    chain: List[Optional[np.ndarray]] = [None] * len(imgs)
+    chain[anchor] = np.eye(3, dtype=np.float64)
+    for index, neighbour in [(i, i + 1) for i in range(anchor - 1, -1, -1)] + [(i, i - 1) for i in range(anchor + 1, len(imgs))]:
+        result = features.estimate_homography(imgs[index], imgs[neighbour], method=detector,
+                                              ransac_threshold=threshold, ransac_method=method)
+        if result.H is None:
+            raise RuntimeError(f"Homography estimation failed between frame {index} and {neighbour}")
+        chain[index] = stitcher_pipeline.normalise_homography(chain[neighbour] @ stitcher_pipeline.normalise_homography(result.H))
+    offset, canvas_size = warping.compute_canvas_bounds([img.shape[:2] for img in imgs], chain)
+    warped, masks = stitcher_pipeline.warp_images(offset, canvas_size, chain, imgs)
+    warped = warping.apply_gain_compensation(warped, masks, anchor_idx=anchor)
+    return stitcher_pipeline.apply_blend(warped, masks, "multiband")
+
+
+# One worked example is enough: the numbers carry the comparison, and the finished panoramas barely differ.
+DEMO_PAIR = "dataset1_img0-img1"  # The pair where the methods differ most in stability
+DEMO_PANORAMA_DATASET = "dataset2"
+
+
+def ransac_example_images(contexts: Sequence[MatchingContext], rows: Sequence[MatchingRow],
+                          datasets: Sequence[BenchmarkDataset], out_dir: str) -> List[str]:
+    files = []
+    for ctx in contexts:
+        if ctx.pair.pair_id == DEMO_PAIR:
+            files.append(os.path.join(out_dir, f"ransac_stability_{DEMO_PAIR}.png"))
+            stability_figure(ctx, rows, files[-1])
+    for dataset in datasets:
+        if dataset.name != DEMO_PANORAMA_DATASET:
+            continue
+        panels = []
+        for config in DEMO_CONFIGS:
+            method, threshold = ransac_settings(config)
+            try:
+                mosaic = mosaic_with_ransac(dataset.images, method, threshold)
+                panels.append(label(resize_to_height(mosaic, 600), f"{config}: {mosaic.shape[1]}x{mosaic.shape[0]}"))
+            except (RuntimeError, cv2.error) as error:
+                panels.append(label(placeholder(600, str(error).strip().splitlines()[0]), f"{config}: FAILED"))
+        files.append(save_image(os.path.join(out_dir, f"ransac_panorama_{dataset.name}.png"),
+                                hstack_to_height(panels, panels[0].shape[0])))
+    return files
+
+
+# ---- Charts and summary ---------------------------------------------------
+
+def per_pair_median(rows: Sequence[MatchingRow], **selectors) -> List[MatchingRow]:
+    return [r for r in rows if all(getattr(r, key) == value for key, value in selectors.items())]
+
+
+def matching_charts(rows: Sequence[MatchingRow], out_dir: str) -> None:
+    flann = [r for r in rows if r.benchmark == "flann"]
+    fig, axes = plt.subplots(1, len(MATCHING_DETECTORS), figsize=(4.6 * len(MATCHING_DETECTORS), 4), squeeze=False)
+    for ax, detector in zip(axes[0], MATCHING_DETECTORS):
+        for config, colour in (("BF", "#444444"), ("FLANN-50", "#0072B2"), ("FLANN-150", "#D55E00")):
+            points = []
+            for variant in [*map(str, FLANN_BUDGETS), "default"]:
+                selected = per_pair_median(flann, detector=detector, config=config, variant=variant)
+                if selected:
+                    points.append((median_of(selected, "descriptors"), median_of(selected, "time_ms")))
+            if points:
+                ax.plot(*zip(*sorted(points)), marker="o", label=config, color=colour)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlabel("descriptors per image")
+        ax.set_ylabel("match time (ms, median over pairs)")
+        ax.set_title(detector, fontsize=10)
+        ax.legend(fontsize=8)
+    save_figure(fig, os.path.join(out_dir, "flann_vs_bf.png"))
+
+    ratio = [r for r in rows if r.benchmark == "ratio"]
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+    for ax, attribute, title in zip(axes, ("correct", "precision_pct", "stability_px"),
+                                    ("Correct matches (median over pairs)", "Precision % (correct / survivors)",
+                                     "Homography stability (px, lower is better)")):
+        for detector in MATCHING_DETECTORS:
+            ys = [median_of(per_pair_median(ratio, detector=detector, config=f"{r:.2f}"), attribute) for r in MATCH_RATIOS]
+            ax.plot(MATCH_RATIOS, ys, marker="o", label=detector, color=COLOURS[detector])
+        ax.axvline(BASELINE_RATIO, color="grey", linestyle=":", label="current (0.75)")
+        ax.set_xlabel("Lowe ratio")
+        ax.set_title(title, fontsize=10)
+        if attribute == "correct":
+            ax.set_yscale("log")
+        if attribute == "stability_px":
+            for detector in MATCHING_DETECTORS:
+                plateau, _ = ratio_plateau(rows, detector)
+                if len(plateau) > 1:
+                    ax.axvspan(float(min(plateau)) - 0.01, float(max(plateau)) + 0.01, color=COLOURS[detector], alpha=0.1)
+            ax.set_yscale("log")
+        ax.legend(fontsize=8)
+    save_figure(fig, os.path.join(out_dir, "ratio_sweep.png"))
+
+    ransac_bar_chart(rows, "ransac", RANSAC_CONFIGS, os.path.join(out_dir, "ransac_options.png"))
+    if any(r.benchmark == "video_ransac" for r in rows):
+        ransac_bar_chart(rows, "video_ransac", VIDEO_RANSAC_CONFIGS, os.path.join(out_dir, "video_ransac_options.png"))
+
+
+def ransac_bar_chart(rows: Sequence[MatchingRow], benchmark: str, configs, path: str) -> None:
+    ransac = [r for r in rows if r.benchmark == benchmark]
+    names = [name for name, _, _ in configs]
+    fig, axes = plt.subplots(1, 2, figsize=(14 if len(names) > 6 else 10, 4.2))
+    for ax, attribute, title in zip(axes, ("stability_px", "fb_drift_px"),
+                                    ("Homography stability (px; bars = median, whiskers = pair range)",
+                                     "Forward/backward drift (px; bars = median, whiskers = pair range)")):
+        series, errors = {}, {}
+        for detector in MATCHING_DETECTORS:
+            per_config = [[getattr(r, attribute) for r in ransac if r.detector == detector and r.config == n
+                           and np.isfinite(getattr(r, attribute))] or [NAN] for n in names]
+            series[detector] = [float(np.median(v)) for v in per_config]
+            errors[detector] = ([float(np.min(v)) for v in per_config], [float(np.max(v)) for v in per_config])
+        grouped_bar(ax, names, series, "px", title, errors, log=True)
+        ax.tick_params(axis="x", labelrotation=45)
+    save_figure(fig, path)
+
+
+def matching_summary(rows: Sequence[MatchingRow], out_dir: str, runs: int, demo_files: Sequence[str] = ()) -> str:
+    decisions = matching_decisions(rows)
+    decision_table = markdown_table(["Benchmark", "Detector", "Verdict", "Recommendation"], decisions)
+    print_table("Matching: decisions", ["Benchmark", "Detector", "Verdict", "Recommendation"], decisions)
+
+    def tables(benchmark, config_order, columns, variant="", tally=False):
+        headers = ["Detector", "Config"] + [c[0] for c in columns] + ["Verdict vs baseline"] + (["Pairs better / worse / same"] if tally else [])
+        table = []
+        for detector in MATCHING_DETECTORS:
+            base_config = config_order[0]
+            base = index_rows(rows, benchmark, detector, base_config, variant)
+            for config in config_order:
+                selected = per_pair_median(rows, benchmark=benchmark, detector=detector, config=config, variant=variant)
+                if not selected:
+                    continue
+                metrics = FLANN_METRICS if benchmark == "flann" else STABILITY_METRICS
+                verdict = "baseline" if config == base_config else compare_configs(
+                    base, index_rows(rows, benchmark, detector, config, variant), metrics)
+                extra = (["-" if config == base_config else pair_tally(base, index_rows(rows, benchmark, detector, config, variant), metrics)]
+                         if tally else [])
+                table.append([detector, config] + [fmt(median_of(selected, attr), digits) for _, attr, digits in columns] + [verdict] + extra)
+        return headers, table
+
+    flann_columns = [("Match ms", "time_ms", 1), ("Survivors", "survivors", 0), ("Correct", "correct", 0),
+                     ("Precision %", "precision_pct", 0), ("Recovered % of BF", "recovered_pct", 0),
+                     ("Extra % not in BF", "extra_pct", 0), ("F/B drift px", "fb_drift_px", 1)]
+    flann_headers, flann_table = [], []
+    for variant in ("default", "3000"):
+        headers, table = tables("flann", ["BF"] + [f"FLANN-{c}" for c in FLANN_CHECKS], flann_columns, variant)
+        if table:
+            flann_headers = headers
+            flann_table += [[f"{row[0]} ({variant})"] + row[1:] for row in table]
+    ratio_columns = [("Survivors", "survivors", 0), ("Correct", "correct", 0), ("Precision %", "precision_pct", 0),
+                     ("Stability px", "stability_px", 2), ("F/B drift px", "fb_drift_px", 1), ("Coverage %", "coverage_pct", 0)]
+    ratio_headers, ratio_table = tables("ratio", ["0.75"] + [f"{r:.2f}" for r in MATCH_RATIOS if r != BASELINE_RATIO],
+                                        ratio_columns)
+    ransac_columns = [("Re-scored inliers", "rescored_inliers", 0), ("Coverage %", "coverage_pct", 0),
+                      ("Stability px", "stability_px", 2), ("F/B drift px", "fb_drift_px", 1), ("Fit ms", "time_ms", 1)]
+    ransac_headers, ransac_table = tables("ransac", [n for n, _, _ in RANSAC_CONFIGS], ransac_columns)
+    print_table("Matching: brute force vs FLANN", flann_headers, flann_table)
+    print_table("Matching: ratio sweep", ratio_headers, ratio_table)
+    print_table("Matching: RANSAC options", ransac_headers, ransac_table)
+    video_headers, video_table = tables("video_ransac", [n for n, _, _ in VIDEO_RANSAC_CONFIGS], ransac_columns, tally=True)
+    if video_table:
+        print_table("Matching: RANSAC options on the video (affine)", video_headers, video_table)
+
+    def image(name):
+        return markdown_image(out_dir, os.path.join(out_dir, name), name)
+
+    sections = [
+        ("Decisions", decision_table + "\n\nCLEAR = better (or worse) by more than the noise on at least two pairs, and "
+                      "never the other way. SMALL = within noise or the practical minimum, so it is a judgement call. "
+                      "MIXED = better on some metrics or pairs and worse on others."),
+        ("How the verdicts are decided", "\n".join([
+            "- An option beats the baseline on a metric only if the improvement exceeds **both** the noise **and** a practical "
+            "minimum: 10% for counts, 20% for time, 1 px for drift and stability.",
+            "- **Noise**: for stability and drift, the interquartile range across 6 batches of 8 bootstrap resamples; for time, the "
+            "min-max spread over the timed runs; for counts, none (only the practical minimum applies).",
+            "- **Stability** is the spread of image A's four projected corners when a random 20% of the matches is left out "
+            "and the homography refitted. `cv2.findHomography` is deterministic, so repeating it would show no noise.",
+            "- **Correct matches** reproject within 3.5 px of a reference homography fitted with the previous default settings "
+            "(ratio 0.75, RANSAC at 3.5 px). This favours the defaults slightly, so read precision with that in mind. "
+            "Inliers are re-scored at a common 3.5 px so methods with different internal thresholds can be compared.",
+            "- Only three real pairs are used, so a verdict is a consistent direction across pairs, not a statistical test.",
+            "- Tables show the median over the pairs; the CSV has every pair.",
+        ])),
+        ("1. Brute force vs FLANN", markdown_table(flann_headers, flann_table) + "\n\n" + image("flann_vs_bf.png")
+         + "\n\nFLANN is approximate and run-to-run variable. It uses a KD-tree for SIFT and an LSH index for ORB and AKAZE. "
+           "`default` is the detector's natural keypoint count (the pipeline setting); `3000` is capped to the strongest 3000."),
+        ("2. Ratio-test sweep", markdown_table(ratio_headers, ratio_table) + "\n\n" + image("ratio_sweep.png")
+         + "\n\nThe shaded bands on the stability panel are each detector's range of ratios that can't be told apart from 0.75 "
+           "(stability and drift within noise). A wide band means the exact ratio hardly matters."),
+        ("3. RANSAC options", markdown_table(ransac_headers, ransac_table) + "\n\n" + image("ransac_options.png")),
+        ("One worked example", "The numbers above carry the comparison; these two images illustrate it, for the previous "
+         "default (`RANSAC@3.5`), the winner (`USAC_DEFAULT@3.5`) and a contrast (`USAC_MAGSAC@3.5`).\n\n"
+         "- **Stability** (data_1): where image A's corners land for the full fit (bold) and for 30 resamples that each leave "
+         "out 20% of the matches (faint). Tight outlines mean the homography is well determined; scatter means it is not. "
+         "Wild outliers are clipped to a window around B.\n"
+         "- **Panorama** (data_2): the full pipeline with only the RANSAC method swapped. The finished mosaics are almost "
+         "identical, so the benefit is in how well-determined the geometry is, not in a visible difference.\n\n"
+         + "\n\n".join(image(os.path.basename(f)) for f in demo_files)),
+    ]
+    if video_table:
+        sections.append(("4. RANSAC options on the video (affine path)", markdown_table(video_headers, video_table)
+                         + "\n\n" + image("video_ransac_options.png")
+                         + "\n\nThe video pipeline fits affine transforms between consecutive keyframes (a projective chain "
+                           "blows up on this video), so this compares the methods `cv2.estimateAffine2D` accepts, over every "
+                           "consecutive keyframe pair (the table shows the median; the last column counts the pairs where the "
+                           "option is clearly better, clearly worse, or the same). The rule for CLEAR was designed for three "
+                           "pairs and requires that no pair goes the other way, so with many pairs read the tally as well as "
+                           "the verdict."))
+    path = os.path.join(out_dir, "summary.md")
+    write_summary(path, "Matching-stage benchmark: matcher, ratio test and RANSAC", sections, runs)
+    return path
+
+
+def run_matching_benchmark(datasets: Sequence[BenchmarkDataset], runs: int, out_dir: str, run_id: str) -> None:
+    out_dir = ensure_dir(os.path.join(out_dir, "matching", run_id))
+    pairs = build_image_pairs(datasets)
+    if not pairs:
+        print("[matching] No image datasets available")
+        return
+    print(">>> Matching benchmark")
+    contexts = [c for pair in pairs for detector in MATCHING_DETECTORS
+                if (c := build_matching_context(pair, detector)) is not None]
+    rows = run_ratio_benchmark(contexts, runs) + run_ransac_benchmark(contexts, runs) + run_flann_benchmark(contexts, runs)
+    video_contexts = [c for dataset in datasets if dataset.is_video for pair in video_pairs(dataset)
+                      for detector in MATCHING_DETECTORS if (c := build_matching_context(pair, detector, affine=True)) is not None]
+    rows += run_video_ransac_benchmark(video_contexts, runs)
+    matching_charts(rows, out_dir)
+    demo_files = ransac_example_images(contexts, rows, datasets, out_dir)
+    write_csv(os.path.join(out_dir, "results.csv"), rows)
+    print(f"[matching] Wrote {matching_summary(rows, out_dir, runs, demo_files)}")
+
+
+# ---------------------------------------------------------------------------
+# Benchmark 5: video keyframe selection (feature homography vs optical flow)
+# ---------------------------------------------------------------------------
+
+TRACK_WIDTH = 640  # Optical-flow methods work on grayscale frames this wide
+KEYFRAME_MIN_RATIO = stitcher_pipeline.VIDEO_KEYFRAME_MIN_DISPLACEMENT_RATIO
+KEYFRAME_MAX_RATIO = 0.45  # perform_optical_displacement_filter's default upper limit
+MAX_KEYFRAMES = 15  # perform_optical_displacement_filter's default cap
+
+
+@dataclass(frozen=True)
+class KeyframeMethod:
+    name: str
+    kind: str  # geometric (the pipeline's filter) | lk_direct | lk_chained | dis_chained
+    step: int  # Raw frames between the frames it looks at; 0 means the pipeline's own sampled frames
+
+
+KEYFRAME_METHODS = (
+    KeyframeMethod("akaze_homography", "geometric", 0),
+    KeyframeMethod("lk_sampled", "lk_direct", 0),
+    KeyframeMethod("lk_dense_1", "lk_chained", 1),
+    KeyframeMethod("lk_dense_3", "lk_chained", 3),
+    KeyframeMethod("dis_dense_3", "dis_chained", 3),
+)
+KEYFRAME_BASELINE = KEYFRAME_METHODS[0].name
+COLOURS.update({"akaze_homography": "#0072B2", "lk_sampled": "#E69F00", "lk_dense_1": "#009E73",
+                "lk_dense_3": "#56B4E9", "dis_dense_3": "#CC79A7"})
+
+
+@dataclass
+class VideoContext:
+    path: str
+    sampled_indices: List[int]  # Raw frame index of each frame the pipeline samples
+    sampled_frames: List[np.ndarray]  # Exactly what the pipeline's filter receives
+    grays: Dict[int, np.ndarray]  # Raw frame index -> tracking image, for every frame up to the last sampled one
+    scale: float  # Pipeline frame width / tracking frame width
+
+    @property
+    def span_end(self) -> int:
+        return self.sampled_indices[-1]
+
+
+@dataclass
+class KeyframeRow:
+    method: str
+    keyframes: int
+    uncapped_keyframes: int
+    runtime_ms: float
+    runtime_min_ms: float
+    runtime_max_ms: float
+    frames_processed: int
+    ms_per_frame: float
+    lost_steps: int
+    pairs: int
+    linkable_pairs: int
+    linkable_pct: float
+    median_overlap_pct: float
+    min_overlap_pct: float
+    in_band_pct: float
+    shift_error_px: float
+    sharpness_ratio: float
+    mosaic_status: str
+    mosaic_ms: float
+    mosaic_mpix: float
+    mosaic_coverage_pct: float
+    mosaic_sharpness: float
+
+
+@dataclass
+class KeyframePairRow:
+    method: str
+    pair: int
+    frame_a: int
+    frame_b: int
+    gap_frames: int
+    inliers: int
+    linkable: bool
+    reference_shift_px: float
+    reference_shift_ratio: float
+    overlap_pct: float
+    in_band: bool
+    estimated_shift_px: float
+    shift_error_px: float
+
+
+@dataclass
+class LinkMeasure:
+    inliers: int
+    shift_px: float
+    overlap_pct: float
+    linkable: bool
+
+
+def sampled_frame_indices(total_frames: int) -> List[int]:
+    step = VIDEO_FRAME_STEP
+    if total_frames > 0 and (total_frames // step) > stitcher_pipeline.VIDEO_MAX_FRAMES:
+        step = max(1, total_frames // stitcher_pipeline.VIDEO_MAX_FRAMES)
+    return list(range(0, total_frames, step))[:stitcher_pipeline.VIDEO_MAX_FRAMES]
+
+
+# Decode the wanted raw frames (sequentially: seeking in an mp4 isn't frame-accurate), sized like the pipeline's frames.
+def decode_frames(path: str, indices: Sequence[int], max_width: int) -> Dict[int, np.ndarray]:
+    wanted = set(indices)
+    frames: Dict[int, np.ndarray] = {}
+    cap = cv2.VideoCapture(path)
+    try:
+        for index in range(max(wanted) + 1):
+            if not cap.grab():
+                break
+            if index in wanted:
+                ok, frame = cap.retrieve()
+                if ok:
+                    frames[index] = resize_image(frame, max_width) if frame.shape[1] > max_width else frame
+    finally:
+        cap.release()
+    return frames
+
+
+def load_video_context(data_dir: str) -> VideoContext:
+    folder = os.path.join(data_dir, "data_3")
+    path = find_video_file(folder)
+    if path is None:
+        raise FileNotFoundError(f"No video found in {folder}")
+    cap = cv2.VideoCapture(path)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+
+    sampled_frames = load_video(folder, frame_step=VIDEO_FRAME_STEP, max_frames=stitcher_pipeline.VIDEO_MAX_FRAMES,
+                                max_width=stitcher_pipeline.VIDEO_MAX_WIDTH)
+    sampled_indices = sampled_frame_indices(total_frames)
+    if len(sampled_indices) != len(sampled_frames):
+        raise RuntimeError(f"Could not reproduce the pipeline's frame sampling: {len(sampled_indices)} vs {len(sampled_frames)}")
+
+    grays: Dict[int, np.ndarray] = {}
+    cap = cv2.VideoCapture(path)
+    try:
+        for index in range(sampled_indices[-1] + 1):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            grays[index] = cv2.cvtColor(resize_image(frame, TRACK_WIDTH), cv2.COLOR_BGR2GRAY)
+    finally:
+        cap.release()
+    return VideoContext(path, sampled_indices, sampled_frames, grays, sampled_frames[0].shape[1] / TRACK_WIDTH)
+
+
+def tracking_frames(ctx: VideoContext, step: int) -> List[Tuple[int, np.ndarray]]:
+    indices = ctx.sampled_indices if step == 0 else list(range(0, ctx.span_end + 1, step))
+    if indices[-1] != ctx.span_end:
+        indices = indices + [ctx.span_end]
+    return [(i, ctx.grays[i]) for i in indices]
+
+
+# Runs one method; returns the uncapped selection. Shifts are converted to the pipeline's frame size.
+def select_keyframes(method: KeyframeMethod, ctx: VideoContext) -> flow_keyframes.FlowSelection:
+    min_ratio, max_ratio = KEYFRAME_MIN_RATIO, KEYFRAME_MAX_RATIO
+    if method.kind == "geometric":
+        with contextlib.redirect_stdout(io.StringIO()):
+            chosen = stitcher_pipeline.perform_optical_displacement_filter(
+                ctx.sampled_frames, method=stitcher_pipeline.DEFAULT_DETECTOR, min_displacement_ratio=min_ratio,
+                max_displacement_ratio=max_ratio, max_keyframes=10 ** 6)
+        position = {id(frame): i for i, frame in enumerate(ctx.sampled_frames)}
+        return flow_keyframes.FlowSelection([ctx.sampled_indices[position[id(f)]] for f in chosen],
+                                            frames_processed=len(ctx.sampled_frames))
+
+    frames = tracking_frames(ctx, method.step)
+    if method.kind == "lk_direct":
+        selection = flow_keyframes.select_by_direct_estimate(frames, flow_keyframes.estimate_lk_affine, min_ratio, max_ratio)
+    elif method.kind == "lk_chained":
+        selection = flow_keyframes.select_by_chained_motion(frames, flow_keyframes.estimate_lk_affine, min_ratio)
+    else:
+        selection = flow_keyframes.select_by_chained_motion(
+            frames, flow_keyframes.make_dense_flow_estimator(), min_ratio)
+    selection.shift_px = {i: s * ctx.scale for i, s in selection.shift_px.items()}
+    return selection
+
+
+# How a later keyframe sits against an earlier one, measured with AKAZE and the affine fit the video pipeline stitches with.
+# This is the same reference for every method.
+def measure_link(earlier: np.ndarray, later: np.ndarray) -> LinkMeasure:
+    result = features.estimate_homography(
+        later, earlier, method=stitcher_pipeline.DEFAULT_DETECTOR, estimate_affine_only=True,
+        ransac_method=stitcher_pipeline.DEFAULT_RANSAC_METHOD)
+    linkable = result.H is not None and result.num_inliers >= MIN_INLIERS
+    if result.H is None:
+        return LinkMeasure(0, NAN, NAN, False)
+    height, width = earlier.shape[:2]
+    quad = warping.project_image_corners(later.shape[:2], result.H).astype(np.float32)
+    frame_quad = np.float32([[0, 0], [width, 0], [width, height], [0, height]])
+    area, _ = cv2.intersectConvexConvex(quad, frame_quad)
+    return LinkMeasure(result.num_inliers, warping.centre_shift(result.H, later.shape[:2]),
+                       float(area) / (width * height) * 100.0, linkable)
+
+
+def keyframe_mosaic(frames: List[np.ndarray]):
+    started = time.perf_counter()
+    try:
+        mosaic = stitcher_pipeline.mosaic_images(
+            frames, method=stitcher_pipeline.DEFAULT_DETECTOR, anchor_mode="center", blend_mode="multiband",
+            use_gain_compensation=True, affine_regularization=True)
+        return "OK", mosaic, (time.perf_counter() - started) * 1000.0
+    except (RuntimeError, cv2.error, ValueError) as error:
+        return f"FAILED: {str(error).strip().splitlines()[0][:100]}", None, (time.perf_counter() - started) * 1000.0
+
+
+def evaluate_keyframes(method: KeyframeMethod, selection: flow_keyframes.FlowSelection, timing: Timing,
+                       frames: Dict[int, np.ndarray], links: dict, pool_sharpness: float,
+                       out_dir: str) -> Tuple[KeyframeRow, List[KeyframePairRow], Optional[np.ndarray]]:
+    kept = stitcher_pipeline.limit_keyframe_count(selection.indices, MAX_KEYFRAMES)
+    previous_before_cap = dict(zip(selection.indices[1:], selection.indices[:-1]))
+    diagonal = float(np.hypot(*frames[kept[0]].shape[:2]))
+    min_shift, max_shift = KEYFRAME_MIN_RATIO * diagonal, KEYFRAME_MAX_RATIO * diagonal
+
+    pair_rows: List[KeyframePairRow] = []
+    for number, (a, b) in enumerate(zip(kept[:-1], kept[1:]), start=1):
+        if (a, b) not in links:
+            links[(a, b)] = measure_link(frames[a], frames[b])
+        link = links[(a, b)]
+        estimated = selection.shift_px.get(b, NAN) if previous_before_cap.get(b) == a else NAN
+        error = abs(estimated - link.shift_px) if link.linkable and np.isfinite(estimated) else NAN
+        in_band = link.linkable and min_shift <= link.shift_px <= max_shift
+        pair_rows.append(KeyframePairRow(
+            method.name, number, a, b, b - a, link.inliers, link.linkable, link.shift_px, link.shift_px / diagonal,
+            link.overlap_pct if link.linkable else 0.0, in_band, estimated, error))
+
+    overlaps = [r.overlap_pct for r in pair_rows]
+    # The shift estimate is judged on every pair the method itself chose, not just the pairs left after the cap
+    errors = []
+    for a, b in zip(selection.indices[:-1], selection.indices[1:]):
+        estimated = selection.shift_px.get(b, NAN)
+        if not np.isfinite(estimated):
+            continue
+        if (a, b) not in links:
+            links[(a, b)] = measure_link(frames[a], frames[b])
+        if links[(a, b)].linkable:
+            errors.append(abs(estimated - links[(a, b)].shift_px))
+    sharpness = float(np.mean([laplacian_variance(to_gray_float(frames[i])) for i in kept])) / max(pool_sharpness, 1e-6)
+
+    status, mosaic, mosaic_ms = keyframe_mosaic([frames[i] for i in kept])
+    height, width = mosaic.shape[:2] if mosaic is not None else (0, 0)
+    row = KeyframeRow(
+        method.name, len(kept), len(selection.indices), timing.median_ms, timing.min_ms, timing.max_ms,
+        selection.frames_processed, timing.median_ms / max(selection.frames_processed, 1), selection.lost_steps,
+        len(pair_rows), sum(r.linkable for r in pair_rows),
+        sum(r.linkable for r in pair_rows) / max(len(pair_rows), 1) * 100.0,
+        float(np.median(overlaps)) if overlaps else NAN, float(np.min(overlaps)) if overlaps else NAN,
+        sum(r.in_band for r in pair_rows) / max(len(pair_rows), 1) * 100.0,
+        float(np.median(errors)) if errors else NAN, sharpness, status, mosaic_ms, width * height / 1e6,
+        coverage_percent(mosaic) if mosaic is not None else NAN,
+        comparable_sharpness(mosaic) if mosaic is not None else NAN)
+    save_keyframe_strip_visual([frames[i] for i in kept], os.path.join(out_dir, f"keyframes_{method.name}.png"))
+    if mosaic is not None:
+        save_image(os.path.join(out_dir, f"mosaic_{method.name}.png"), mosaic)
+    return row, pair_rows, mosaic
+
+
+def method_bar(ax, rows: Sequence[KeyframeRow], attribute: str, ylabel: str, title: str, log: bool = False,
+               errors: Optional[Tuple[Sequence[float], Sequence[float]]] = None) -> None:
+    names = [r.method for r in rows]
+    values = [getattr(r, attribute) for r in rows]
+    values = [0.0 if v is None or not np.isfinite(v) else v for v in values]
+    yerr = None
+    if errors:
+        yerr = [np.maximum(np.array(values) - np.array(errors[0]), 0), np.maximum(np.array(errors[1]) - np.array(values), 0)]
+    ax.bar(names, values, color=[COLOURS[n] for n in names], yerr=yerr, capsize=3)
+    ax.set_ylabel(ylabel)
+    ax.set_title(title, fontsize=10)
+    ax.tick_params(axis="x", labelrotation=30, labelsize=8)
+    if log:
+        ax.set_yscale("log")
+
+
+def keyframe_charts(rows: Sequence[KeyframeRow], pair_rows: Sequence[KeyframePairRow], ctx: VideoContext,
+                    out_dir: str) -> None:
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8))
+    method_bar(axes[0, 0], rows, "runtime_ms", "ms (median; bars: min-max)", "Selection runtime", log=True,
+               errors=([r.runtime_min_ms for r in rows], [r.runtime_max_ms for r in rows]))
+    method_bar(axes[0, 1], rows, "keyframes", "keyframes", f"Keyframes selected (cap {MAX_KEYFRAMES})")
+    method_bar(axes[0, 2], rows, "linkable_pct", "% of consecutive pairs", f"Pairs AKAZE can link (>= {MIN_INLIERS} inliers)")
+    method_bar(axes[1, 0], rows, "median_overlap_pct", "% of frame area", "Median overlap of consecutive keyframes")
+    method_bar(axes[1, 1], rows, "shift_error_px", "px", "Shift estimate error vs AKAZE reference (median)")
+    method_bar(axes[1, 2], rows, "sharpness_ratio", "Laplacian variance vs all sampled frames", "Keyframe sharpness")
+    axes[1, 2].axhline(1.0, color="grey", linestyle=":")
+    save_figure(fig, os.path.join(out_dir, "summary_bars.png"))
+
+    fig, ax = plt.subplots(figsize=(12, 3 + 0.4 * len(rows)))
+    for level, row in enumerate(rows):
+        indices = [ctx.sampled_indices[0]] + [r.frame_b for r in pair_rows if r.method == row.method]
+        ax.scatter(indices, [level] * len(indices), marker="|", s=700, color=COLOURS[row.method])
+    ax.set_yticks(range(len(rows)))
+    ax.set_yticklabels([r.method for r in rows])
+    ax.set_xlabel("raw video frame")
+    ax.set_title("Where each method puts its keyframes", fontsize=10)
+    ax.set_ylim(-0.7, len(rows) - 0.3)
+    ax.invert_yaxis()
+    save_figure(fig, os.path.join(out_dir, "timeline.png"))
+
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    series = {}
+    for row in rows:
+        selected = [r for r in pair_rows if r.method == row.method]
+        series[row.method] = ([r.pair for r in selected], [r.overlap_pct for r in selected])
+    line_sweep(ax, series, "consecutive keyframe pair", "overlap (% of frame area; 0 = AKAZE cannot link)",
+               "Overlap between consecutive keyframes")
+    save_figure(fig, os.path.join(out_dir, "overlap.png"))
+
+
+def keyframe_summary(rows: Sequence[KeyframeRow], ctx: VideoContext,
+                     out_dir: str, runs: int) -> str:
+    headers = ["Method", "Keyframes (uncapped)", "Select ms (min-max)", "ms/frame", "Lost steps", "Linkable pairs",
+               "Median / min overlap %", "In band %", "Shift err px", "Sharpness ratio"]
+    table = [[r.method, f"{r.keyframes} ({r.uncapped_keyframes})", f"{r.runtime_ms:.0f} ({r.runtime_min_ms:.0f}-{r.runtime_max_ms:.0f})",
+              fmt(r.ms_per_frame, 1), r.lost_steps, f"{r.linkable_pairs}/{r.pairs}",
+              f"{fmt(r.median_overlap_pct, 0)} / {fmt(r.min_overlap_pct, 0)}", fmt(r.in_band_pct, 0),
+              fmt(r.shift_error_px, 1), fmt(r.sharpness_ratio)] for r in rows]
+    mosaic_headers = ["Method", "Mosaic", "Mosaic s", "Size Mpix", "Coverage %", "Sharpness"]
+    mosaic_table = [[r.method, r.mosaic_status, fmt(r.mosaic_ms / 1000.0, 1), fmt(r.mosaic_mpix), fmt(r.mosaic_coverage_pct, 0),
+                     fmt(r.mosaic_sharpness, 0)] for r in rows]
+    print_table("Video keyframe selection", headers, table)
+    print_table("Mosaic built from each method's keyframes", mosaic_headers, mosaic_table)
+
+    base = next(r for r in rows if r.method == KEYFRAME_BASELINE)
+    findings = []
+    for r in rows:
+        if r is base:
+            continue
+        findings.append(
+            f"- **{r.method}** vs {base.method}: {base.runtime_ms / max(r.runtime_ms, 1e-6):.1f}x as fast "
+            f"({r.runtime_ms:.0f} vs {base.runtime_ms:.0f} ms), {r.keyframes} vs {base.keyframes} keyframes, "
+            f"{r.linkable_pairs}/{r.pairs} vs {base.linkable_pairs}/{base.pairs} pairs linkable, median overlap "
+            f"{fmt(r.median_overlap_pct, 0)}% vs {fmt(base.median_overlap_pct, 0)}%, mosaic {r.mosaic_status} "
+            f"({fmt(r.mosaic_mpix)} vs {fmt(base.mosaic_mpix)} Mpix).")
+
+    capped = [r.method for r in rows if r.uncapped_keyframes > MAX_KEYFRAMES]
+    if capped:
+        findings.insert(0, f"- {', '.join(capped)} found more than {MAX_KEYFRAMES} keyframes, so the cap thinned them evenly. "
+                           "Where that happens the cap, not the method, sets the final spacing and overlap.")
+
+    def image(name):
+        return markdown_image(out_dir, os.path.join(out_dir, name), name)
+
+    sections = [
+        ("How to read this", "\n".join([
+            f"- **The task**: from the pipeline's video (`data_3`), choose the frames to mosaic. A new keyframe is wanted once the "
+            f"camera has moved {KEYFRAME_MIN_RATIO:.0%} of the frame diagonal from the last one. {MAX_KEYFRAMES} keyframes is the cap "
+            f"(spread evenly if a method finds more, so consecutive overlap then drops).",
+            f"- **akaze_homography** is the current `perform_optical_displacement_filter` on the pipeline's {len(ctx.sampled_frames)} "
+            f"sampled frames (every {ctx.sampled_indices[1]} raw frames). **lk_sampled** is the same loop with Lucas-Kanade flow "
+            "and a similarity fit instead of AKAZE and a homography. **lk_dense_N** and **dis_dense_N** look at every Nth raw "
+            "frame and accumulate the frame-to-frame motion since the last keyframe (sparse LK corners, or DIS dense flow "
+            "sampled on a grid).",
+            f"- All methods see the same stretch of video (frames 0 to {ctx.span_end}). Flow methods work on {TRACK_WIDTH}px grayscale "
+            "frames, AKAZE on the pipeline's 1280px colour frames, so runtime includes that resolution difference. Video decoding "
+            "is not timed.",
+            f"- **Reference**: every consecutive keyframe pair is re-measured with AKAZE and the affine fit the video pipeline stitches "
+            f"with. **Linkable** means at least {MIN_INLIERS} inliers (a pair the stitcher could chain). **Overlap** is the area the later frame "
+            "covers of the earlier one (0 for unlinkable pairs). **In band** is a reference shift inside the intended "
+            f"{KEYFRAME_MIN_RATIO:.0%}-{KEYFRAME_MAX_RATIO:.0%} of the diagonal. **Shift err** is how far the method's own shift "
+            "estimate is from the reference (n/a for AKAZE, which is the reference).",
+            "- **Lost steps** are motion estimates that failed. For the chained methods each one makes the accumulated shift an "
+            "underestimate, so keyframes come later than intended.",
+            "- **Sharpness ratio** is the mean Laplacian variance of the keyframes over that of all sampled frames; below 1 means "
+            "blurrier frames were chosen.",
+            "- AKAZE is the reference and is also the baseline's own measurer, so it is favoured on linkability. There is one video "
+            "and no ground truth, and each mosaic is a single run.",
+        ])),
+        ("Findings", "\n".join(findings)),
+        ("Keyframe selection", markdown_table(headers, table) + "\n\n" + image("summary_bars.png") + "\n\n"
+         + image("timeline.png") + "\n\n" + image("overlap.png")),
+        ("Mosaic from each method's keyframes", markdown_table(mosaic_headers, mosaic_table) + "\n\n" + image("mosaics.png")),
+        ("Keyframe strips", "\n\n".join(f"**{r.method}**\n\n{image(f'keyframes_{r.method}.png')}" for r in rows)),
+    ]
+    path = os.path.join(out_dir, "summary.md")
+    write_summary(path, "Video keyframe benchmark: feature homography vs optical flow", sections, runs)
+    return path
+
+
+def run_keyframe_benchmark(data_dir: str, runs: int, out_dir: str, run_id: str) -> None:
+    out_dir = ensure_dir(os.path.join(out_dir, "keyframes", run_id))
+    print(">>> Keyframe benchmark")
+    ctx = load_video_context(data_dir)
+    print(f"  {len(ctx.sampled_frames)} sampled frames, tracking frames 0-{ctx.span_end}")
+
+    selections: Dict[str, Tuple[flow_keyframes.FlowSelection, Timing]] = {}
+    for method in KEYFRAME_METHODS:
+        selection, timing = measure(lambda m=method: select_keyframes(m, ctx), runs)
+        selections[method.name] = (selection, timing)
+        print(f"  {method.name}: {len(selection.indices)} keyframes, {timing.median_ms:.0f} ms, "
+              f"{selection.lost_steps} lost steps")
+
+    needed = {i for selection, _ in selections.values() for i in selection.indices}
+    frames = decode_frames(ctx.path, sorted(needed | set(ctx.sampled_indices)), stitcher_pipeline.VIDEO_MAX_WIDTH)
+    pool_sharpness = float(np.mean([laplacian_variance(to_gray_float(f)) for f in ctx.sampled_frames]))
+
+    links: dict = {}
+    rows: List[KeyframeRow] = []
+    pair_rows: List[KeyframePairRow] = []
+    mosaics: List[np.ndarray] = []
+    for method in KEYFRAME_METHODS:
+        selection, timing = selections[method.name]
+        row, pairs, mosaic = evaluate_keyframes(method, selection, timing, frames, links, pool_sharpness, out_dir)
+        rows.append(row)
+        pair_rows += pairs
+        caption = f"{method.name}: {row.keyframes} keyframes, {row.mosaic_status}"
+        mosaics.append(label(resize_to_height(mosaic, 600), caption) if mosaic is not None
+                       else label(placeholder(600, row.mosaic_status), caption))
+        print(f"  evaluated {method.name}: {row.linkable_pairs}/{row.pairs} linkable, mosaic {row.mosaic_status}")
+
+    save_image(os.path.join(out_dir, "mosaics.png"), vstack_to_width(mosaics, 1600))
+    keyframe_charts(rows, pair_rows, ctx, out_dir)
+    write_csv(os.path.join(out_dir, "results.csv"), rows)
+    write_csv(os.path.join(out_dir, "pairs.csv"), pair_rows)
+    print(f"[keyframes] Wrote {keyframe_summary(rows, ctx, out_dir, runs)}")
+
+
+# ---------------------------------------------------------------------------
 # Command line interface
 # ---------------------------------------------------------------------------
 
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Benchmark feature detectors, blending methods and stitchers.")
-    parser.add_argument("benchmark", choices=("features", "blending", "stitchers", "all"))
+    parser.add_argument("benchmark", choices=("features", "blending", "matching", "stitchers", "keyframes", "all"))
     parser.add_argument("--data-dir", default="data", help="Root folder containing data_1, data_2 and data_3.")
     parser.add_argument("--out-dir", default="benchmarks", help="Folder the results are written to (each run gets a timestamped subfolder per benchmark).")
     parser.add_argument("--runs", type=int, default=5, help="Timed runs per measurement (after one warm-up).")
@@ -1405,18 +2612,22 @@ def main() -> None:
     args = build_argument_parser().parse_args()
     ensure_dir(args.out_dir)
     run_id = new_run_id()
-    selected = {"features", "blending", "stitchers"} if args.benchmark == "all" else {args.benchmark}
+    selected = {"features", "blending", "matching", "stitchers", "keyframes"} if args.benchmark == "all" else {args.benchmark}
 
     image_datasets = load_image_datasets(args.data_dir)
-    if selected & {"features", "blending"} and not image_datasets:
+    if selected & {"features", "blending", "matching"} and not image_datasets:
         raise SystemExit(f"No image datasets found under {args.data_dir}")
 
     if "features" in selected:
         run_feature_benchmark(image_datasets, args.runs, args.out_dir, run_id)
     if "blending" in selected:
         run_blending_benchmark(image_datasets, args.runs, args.out_dir, run_id)
+    if "matching" in selected:
+        run_matching_benchmark(image_datasets + [load_video_dataset(args.data_dir)], args.runs, args.out_dir, run_id)
     if "stitchers" in selected:
         run_stitchers_benchmark(image_datasets + [load_video_dataset(args.data_dir)], args.runs, args.out_dir, run_id)
+    if "keyframes" in selected:
+        run_keyframe_benchmark(args.data_dir, args.runs, args.out_dir, run_id)
 
 
 if __name__ == "__main__":

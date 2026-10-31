@@ -58,10 +58,12 @@ The video loader samples at most 60 frames, resizes sampled frames to at most 12
 
 ## Benchmarks
 
-Three benchmarks run over the project's own datasets (`data/`), using the same downscaled images and video keyframes as the pipeline:
+Five benchmarks run over the project's own datasets (`data/`), using the same downscaled images and video keyframes as the pipeline:
 
 ```
+python benchmarking.py keyframes    # video keyframes: AKAZE homography vs optical flow (Lucas-Kanade, DIS)
 python benchmarking.py features     # SIFT vs ORB vs AKAZE
+python benchmarking.py matching     # brute force vs FLANN, ratio-test value, RANSAC options
 python benchmarking.py blending     # overwrite vs feather vs multiband, with/without gain compensation
 python benchmarking.py stitchers    # custom pipeline vs OpenCV Stitcher (PANORAMA and SCANS)
 python benchmarking.py all          # everything
@@ -75,7 +77,7 @@ Note: running all benchmarks with the default of 5 runs on a Macbook Pro M3 typi
 | `--out-dir`  | `benchmarks` | Directory the results are written to                  |
 | `--runs`     | `5`          | Timed runs per measurement, after one warm-up run     |
 
-Timings are the median of `--runs` runs, with min and max reported as the spread. Use `--runs 1` for a quick smoke test. Each benchmark prints its tables to the terminal and writes a `results.csv` and a `summary.md` that embeds its charts and images. The video (`data_3`) is used only by the stitcher benchmark. Plots need `matplotlib` (included in `requirements.txt`) and render headless.
+Timings are the median of `--runs` runs, with min and max reported as the spread. Use `--runs 1` for a quick smoke test. Each benchmark prints its tables to the terminal and writes a `results.csv` and a `summary.md` that embeds its charts and images. The video (`data_3`) is used by the stitcher, matching and keyframe benchmarks. The keyframe benchmark compares the pipeline's keyframe filter with the optical-flow selectors in `flow_keyframes.py` (never used by the pipeline itself), reporting runtime, how many keyframes each picks, whether consecutive keyframes can still be linked and how much they overlap, and the mosaic built from each. The matching benchmark ends each comparison in a verdict (CLEAR, SMALL or MIXED) so it is clear whether a difference is worth acting on; it only benchmarks and never changes the pipeline's defaults. Plots need `matplotlib` (included in `requirements.txt`) and render headless.
 
 The stitcher benchmark also registers each OpenCV output onto the custom output and writes matching close-ups, a difference map and SSIM. `cv2.createStitcher` was removed in OpenCV 4, so the benchmark uses [`cv2.Stitcher_create`](https://docs.opencv.org/4.13.0/d2/d8d/classcv_1_1Stitcher.html).
 
@@ -100,8 +102,10 @@ Each benchmark run writes to its own timestamped folder (for example `benchmarks
 ```text
 benchmarks/
 ├── feature_detection/<timestamp>/   # summary.md, results.csv, matches_*, keypoints_*, panorama_*, funnel, stage_time, speed_vs_reliability, consistency
+├── matching/<timestamp>/            # summary.md (decisions box first), results.csv, flann_vs_bf, ratio_sweep, ransac_options
 ├── blending/<timestamp>/            # summary.md, results.csv, grid_*, seam_crops_*, diff_*, weights_*, metrics, seam_vs_sharpness, levels_sweep, levels_crops_*
 └── stitchers/<timestamp>/           # summary.md, results.csv, runtime.png, coverage.png,
+└── keyframes/<timestamp>/           # summary.md, results.csv, timeline.png, pairs.csv, overlap.png, mosaic_*.png, keyframes_*.png
                                      # dataset{1,2,3}_{custom,opencv_panorama,opencv_scans,comparison}.png,
                                      # dataset{1,2,3}_aligned_{diff,crops}_{opencv_panorama,opencv_scans}.png, dataset3_keyframes.png
 ```
@@ -123,4 +127,5 @@ Failed stitchers have no output file; the comparison image shows a placeholder a
 - `warping.py` — canvas geometry, image warping, exposure compensation, and blending.
 - `media_io.py` — image/video discovery, loading, frame extraction, and keyframe-strip output.
 - `benchmarking.py` — the feature-detection, blending, and custom-versus-OpenCV stitcher benchmarks.
+- `flow_keyframes.py` - supporting file for benchmarking - an implementation for optical flow for video keyframe selection
 - `index.html` — interactive walkthrough of the mosaicking pipeline with automatic or manual navigation.

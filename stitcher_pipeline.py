@@ -18,6 +18,7 @@ from typing import List, Tuple, Optional
 from features import estimate_homography
 from media_io import load_images_from_folder, verify_filesystem, load_video, save_keyframe_strip_visual
 from warping import (
+    centre_shift,
     compute_canvas_bounds,
     warp_image_with_mask,
     apply_gain_compensation,
@@ -27,6 +28,7 @@ from warping import (
 )
 
 
+DEFAULT_RANSAC_METHOD = cv2.USAC_DEFAULT  # Robust fit used when chaining frame-to-frame transforms (was cv2.RANSAC)
 DEFAULT_DETECTOR = "AKAZE"  # Feature detector used throughout the pipeline (SIFT, AKAZE or ORB)
 MIN_INLIERS_FOR_RELIABLE_MATCH = 15  # Fewer matched feature points than this and the homography can't be trusted
 MULTIBAND_PYRAMID_LEVELS = 4  # Number of frequency bands used by multiband blending
@@ -82,10 +84,7 @@ def measure_shift_from_keyframe(candidate: np.ndarray, keyframe: np.ndarray, met
         return None
 
     # Track where the middle of the candidate lands in the keyframe: that is how far the camera moved
-    height, width = candidate.shape[:2]
-    candidate_centre = np.float32([[[width / 2.0, height / 2.0]]])
-    centre_in_keyframe = cv2.perspectiveTransform(candidate_centre, result.H)
-    return float(np.linalg.norm(centre_in_keyframe[0, 0] - candidate_centre[0, 0]))
+    return centre_shift(result.H, candidate.shape[:2])
 
 
 # Cap total keyframes evenly if flight is very long
@@ -144,7 +143,8 @@ def link_frame_to_anchor_via_neighbour(
     result = estimate_homography(
         imgs[frame_idx], imgs[neighbour_idx],
         method=method,
-        estimate_affine_only=affine_regularization
+        estimate_affine_only=affine_regularization,
+        ransac_method=DEFAULT_RANSAC_METHOD
     )
     if result.H is None:
         raise RuntimeError(f"Homography estimation failed between frame {frame_idx} and {neighbour_idx}")
