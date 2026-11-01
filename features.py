@@ -52,7 +52,7 @@ def create_detector(method: str = "SIFT", max_features: int = 3000):
 
 # Convert the image to grayscale and compute keypoints and descriptors.
 # With cap_keypoints, detect first, keep the strongest max_features keypoints, then describe only those. This holds
-# detectors without an nfeatures setting (AKAZE) to the same keypoint budget as the others.
+# detectors without a features setting (AKAZE) to the same keypoint budget as the others.
 def detect_and_compute(
     img: np.ndarray,
     method: str = "SIFT",

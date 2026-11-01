@@ -79,7 +79,7 @@ Note: running all benchmarks with the default of 5 runs on a Macbook Pro M3 typi
 
 Timings are the median of `--runs` runs, with min and max reported as the spread. Use `--runs 1` for a quick smoke test. Each benchmark prints its tables to the terminal and writes a `results.csv` and a `summary.md` that embeds its charts and images. The video (`data_3`) is used by the stitcher, matching and keyframe benchmarks. The keyframe benchmark compares the pipeline's keyframe filter with the optical-flow selectors in `flow_keyframes.py` (never used by the pipeline itself), reporting runtime, how many keyframes each picks, whether consecutive keyframes can still be linked and how much they overlap, and the mosaic built from each. The matching benchmark ends each comparison in a verdict (CLEAR, SMALL or MIXED) so it is clear whether a difference is worth acting on; it only benchmarks and never changes the pipeline's defaults. Plots need `matplotlib` (included in `requirements.txt`) and render headless.
 
-The stitcher benchmark also registers each OpenCV output onto the custom output and writes matching close-ups, a difference map and SSIM. `cv2.createStitcher` was removed in OpenCV 4, so the benchmark uses [`cv2.Stitcher_create`](https://docs.opencv.org/4.13.0/d2/d8d/classcv_1_1Stitcher.html).
+The stitcher benchmark also registers each OpenCV output onto the custom output and writes matching close-ups, a difference map and SSIM. The results table has an **Images used** column because OpenCV silently drops frames that link weakly to the rest. `cv2.createStitcher` was removed in OpenCV 4, so the benchmark uses [`cv2.Stitcher_create`](https://docs.opencv.org/4.13.0/d2/d8d/classcv_1_1Stitcher.html).
 
 
 ## Output

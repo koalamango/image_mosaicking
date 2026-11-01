@@ -43,6 +43,7 @@ from media_io import find_video_file, load_images_from_folder, load_video, resiz
 
 DETECTORS = ("SIFT", "ORB", "AKAZE")
 BLEND_METHODS = ("overwrite", "feather", "multiband")
+MASK_METHODS = ("multiband_soft", "multiband_hard")  # Multiband with soft (feather-like) vs hard (Voronoi) partition weights
 OPENCV_MODES = {"opencv_panorama": cv2.Stitcher_PANORAMA, "opencv_scans": cv2.Stitcher_SCANS}
 OPENCV_STATUS_NAMES = {
     cv2.Stitcher_OK: "OK",
@@ -801,7 +802,7 @@ def run_feature_benchmark(datasets: Sequence[BenchmarkDataset], runs: int, out_d
 @dataclass
 class BlendRow:
     dataset: str
-    group: str  # main (3 methods x gain off/on) or levels_sweep (multiband, gain on)
+    group: str  # main (3 methods x gain off/on), levels_sweep (multiband, gain on) or mask_comparison (soft vs hard masks)
     method: str
     gain_compensation: bool
     levels: int  # 0 when not applicable
@@ -911,7 +912,7 @@ def run_blend_method(method: str, imgs: List[np.ndarray], masks: List[np.ndarray
         return warping.blend_direct_overwrite(imgs, masks)
     if method == "feather":
         return warping.blend_distance_feather(imgs, masks)
-    return warping.blend_multiband_pyramid(imgs, masks, num_levels=levels)
+    return warping.blend_multiband_pyramid(imgs, masks, num_levels=levels, hard_masks=method == "multiband_hard")
 
 
 def weights_visual(masks: Sequence[np.ndarray], levels: int) -> np.ndarray:
@@ -961,7 +962,7 @@ def run_blending_dataset(dataset: BenchmarkDataset, runs: int, out_dir: str) -> 
     def evaluate(group, method, gain, levels):
         output, timing = measure(lambda: run_blend_method(method, inputs[gain], masks, levels), runs)
         seam_visibility, step, sharpness = blend_metrics(output, regions, stats[gain])
-        rows.append(BlendRow(dataset.name, group, method, gain, levels if method == "multiband" else 0, seam_visibility,
+        rows.append(BlendRow(dataset.name, group, method, gain, levels if method.startswith("multiband") else 0, seam_visibility,
                              step, sharpness, timing.median_ms, timing.min_ms, timing.max_ms))
         return output
 
@@ -981,6 +982,18 @@ def run_blending_dataset(dataset: BenchmarkDataset, runs: int, out_dir: str) -> 
         output = evaluate("levels_sweep", "multiband", True, levels)
         level_crops[levels] = label(crop_around(output, crop_centres["seam"], CROP_SIZE, 2.0), f"{levels} levels")
     print(f"    multiband sweep 1..{max_levels} levels done")
+
+    mask_crops: Dict[str, Dict[str, np.ndarray]] = {}
+    for method in MASK_METHODS:
+        for gain in (False, True):
+            output = evaluate("mask_comparison", method, gain, 4)
+            if gain:
+                mask_crops[method] = {name: crop_around(output, centre, CROP_SIZE, 2.0)
+                                      for name, centre in crop_centres.items()}
+    mask_rows = [hstack_to_height([label(mask_crops[m][name], f"{m} ({caption})") for m in MASK_METHODS],
+                                  mask_crops[MASK_METHODS[0]][name].shape[0] + 40)
+                 for name, caption in (("seam", "strongest overwrite seam edge"), ("texture", "most textured overlap"))]
+    save_image(os.path.join(out_dir, f"mask_crops_{dataset.name}.png"), vstack_to_width(mask_rows, mask_rows[0].shape[1]))
 
     grid_rows = [hstack_to_height([grid_panels[(m, False)], grid_panels[(m, True)]], grid_panels[(m, False)].shape[0])
                  for m in BLEND_METHODS]
@@ -1054,8 +1067,10 @@ def blend_summary(rows: Sequence[BlendRow], dataset_names: Sequence[str], out_di
                              f"{r.runtime_ms:.0f} ({r.runtime_min_ms:.0f}-{r.runtime_max_ms:.0f})"] for r in subset]
     main_rows = table([r for r in rows if r.group == "main"])
     sweep_rows = table([r for r in rows if r.group == "levels_sweep"])
+    mask_rows = table([r for r in rows if r.group == "mask_comparison"])
     print_table("Blending: methods x gain compensation", headers, main_rows)
     print_table("Blending: multiband levels sweep (gain on)", headers, sweep_rows)
+    print_table("Blending: multiband soft vs hard masks", headers, mask_rows)
 
     def images(pattern):
         return "\n\n".join(markdown_image(out_dir, os.path.join(out_dir, pattern.format(n)), pattern.format(n))
@@ -1092,6 +1107,14 @@ def blend_summary(rows: Sequence[BlendRow], dataset_names: Sequence[str], out_di
            "levels, brightness and colour change abruptly at the seam; with too many, colour spreads far into the "
            "neighbouring image and the extra cost brings no visible gain. The current pipeline value is "
            f"{stitcher_pipeline.MULTIBAND_PYRAMID_LEVELS}."),
+        ("2c. Multiband soft vs hard masks", markdown_table(headers, mask_rows) + "\n\n"
+         + images("mask_crops_{}.png")
+         + "\n\n`multiband_soft` weights each image by its distance from the image edge, normalised to sum to 1, so "
+           "every band is averaged across the whole overlap (this is what the pipeline uses). `multiband_hard` gives each "
+           "pixel entirely to the image whose edge is furthest away, and only the per-level blur of the weights mixes the "
+           "images, so fine detail comes from a single image. Hard masks usually score higher on sharpness retention, "
+           "but where the images are misaligned they expose the misalignment as breaks instead of ghosting it, so judge "
+           "them on the close-ups as well as the numbers."),
         ("Choosing a blending method", "Discard configurations whose seams are visible (seam visibility clearly above 1, "
                                        "or visible in the close-ups). Among the rest pick the highest sharpness retention; "
                                        "use runtime only as a tie-breaker unless it is prohibitive for the video mosaic."),
@@ -1141,21 +1164,27 @@ class StitcherRow:
     region_pct: float
     mean_abs_diff: float
     ssim: float
+    frames_used: int  # Input images that made it into the output (OpenCV can drop weakly linked ones)
+    frames_total: int
 
 
+# Each runner returns (status, panorama or None, number of input images used)
 def run_custom(dataset: BenchmarkDataset):
     try:
-        return "OK", stitcher_pipeline.mosaic_images(dataset.images, method=stitcher_pipeline.DEFAULT_DETECTOR, blend_mode="multiband",
-                                                     use_gain_compensation=True, **dataset.pipeline_kwargs)
+        mosaic = stitcher_pipeline.mosaic_images(dataset.images, method=stitcher_pipeline.DEFAULT_DETECTOR, blend_mode="multiband",
+                                                 use_gain_compensation=True, **dataset.pipeline_kwargs)
+        return "OK", mosaic, len(dataset.images)
     except (RuntimeError, cv2.error, ValueError) as error:
-        return f"FAILED: {str(error).strip().splitlines()[0][:100]}", None
+        return f"FAILED: {str(error).strip().splitlines()[0][:100]}", None, 0
 
 
-def run_opencv(dataset: BenchmarkDataset, mode: int):
-    stitcher = cv2.Stitcher_create(mode)
+def run_opencv(dataset: BenchmarkDataset, name: str):
+    stitcher = cv2.Stitcher_create(OPENCV_MODES[name])
     status, panorama = stitcher.stitch(dataset.images)
-    name = OPENCV_STATUS_NAMES.get(status, f"STATUS_{status}")
-    return name, panorama if status == cv2.Stitcher_OK else None
+    status_name = OPENCV_STATUS_NAMES.get(status, f"STATUS_{status}")
+    if status != cv2.Stitcher_OK:
+        return status_name, None, 0
+    return status_name, panorama, len(stitcher.component())
 
 
 def opencv_resolutions(mode: int) -> Tuple[float, float]:
@@ -1291,18 +1320,18 @@ def align_and_compare(custom: np.ndarray, opencv_out: np.ndarray, dataset: str, 
 
 
 # Each stitcher's outcome on one dataset: status, panorama (None on failure) and timing
-StitcherOutput = Tuple[str, Optional[np.ndarray], Timing]
+StitcherOutput = Tuple[str, Optional[np.ndarray], Timing, int]
 
 
 def run_all_stitchers(dataset: BenchmarkDataset, runs: int, out_dir: str) -> Dict[str, StitcherOutput]:
     runners = {"custom": lambda: run_custom(dataset)}
-    runners.update({mode: (lambda m=cv: run_opencv(dataset, m)) for mode, cv in OPENCV_MODES.items()})
+    runners.update({name: (lambda n=name: run_opencv(dataset, n)) for name in OPENCV_MODES})
 
     outputs = {}
     for name, runner in runners.items():
-        (status, panorama), timing = measure(runner, runs)
-        outputs[name] = (status, panorama, timing)
-        print(f"    {name}: {status}, {timing.median_ms:.0f} ms")
+        (status, panorama, frames_used), timing = measure(runner, runs)
+        outputs[name] = (status, panorama, timing, frames_used)
+        print(f"    {name}: {status}, {timing.median_ms:.0f} ms, {frames_used}/{len(dataset.images)} images used")
         if panorama is not None:
             save_image(os.path.join(out_dir, f"{dataset.name}_{name}.png"), panorama)
     return outputs
@@ -1310,8 +1339,8 @@ def run_all_stitchers(dataset: BenchmarkDataset, runs: int, out_dir: str) -> Dic
 
 def save_stitcher_comparison(dataset_name: str, outputs: Dict[str, StitcherOutput], out_dir: str) -> None:
     panels = []
-    for name, (status, panorama, timing) in outputs.items():
-        caption = f"{name}: {timing.median_ms / 1000:.1f}s, {status}"
+    for name, (status, panorama, timing, frames_used) in outputs.items():
+        caption = f"{name}: {timing.median_ms / 1000:.1f}s, {status}, {frames_used} images"
         image = resize_to_height(panorama, 600) if panorama is not None else placeholder(600, status)
         panels.append(label(image, caption))
     save_image(os.path.join(out_dir, f"{dataset_name}_comparison.png"), hstack_to_height(panels, panels[0].shape[0]))
@@ -1332,9 +1361,9 @@ def compare_with_custom(
 
 
 def make_stitcher_row(
-    dataset_name: str, name: str, output: StitcherOutput, alignment: AlignmentResult
+    dataset_name: str, name: str, output: StitcherOutput, alignment: AlignmentResult, frames_total: int
 ) -> StitcherRow:
-    status, panorama, timing = output
+    status, panorama, timing, frames_used = output
     registration, compositing = opencv_resolutions(OPENCV_MODES[name]) if name in OPENCV_MODES else (float("nan"),) * 2
     height, width = panorama.shape[:2] if panorama is not None else (0, 0)
     coverage = coverage_percent(panorama) if panorama is not None else float("nan")
@@ -1342,7 +1371,7 @@ def make_stitcher_row(
     return StitcherRow(
         dataset_name, name, status, timing.median_ms, timing.min_ms, timing.max_ms, width, height,
         coverage, sharpness, registration, compositing, alignment.status, alignment.inliers, alignment.rmse,
-        alignment.region_pct, alignment.mean_abs_diff, alignment.ssim
+        alignment.region_pct, alignment.mean_abs_diff, alignment.ssim, frames_used, frames_total
     )
 
 
@@ -1357,7 +1386,8 @@ def run_stitchers_dataset(dataset: BenchmarkDataset, runs: int, out_dir: str) ->
     custom_panorama = outputs["custom"][1]
     return [
         make_stitcher_row(dataset.name, name, output,
-                          compare_with_custom(name, output[1], custom_panorama, dataset.name, out_dir))
+                          compare_with_custom(name, output[1], custom_panorama, dataset.name, out_dir),
+                          len(dataset.images))
         for name, output in outputs.items()
     ]
 
@@ -1378,8 +1408,10 @@ def stitcher_charts(rows: Sequence[StitcherRow], dataset_names: Sequence[str], o
 
 
 def stitcher_summary(rows: Sequence[StitcherRow], dataset_names: Sequence[str], out_dir: str, runs: int) -> str:
-    headers = ["Dataset", "Stitcher", "Status", "Runtime ms (min-max)", "Size", "Coverage %", "Sharpness (Lap. var)"]
-    table = [[r.dataset, r.stitcher, r.status, f"{r.runtime_ms:.0f} ({r.runtime_min_ms:.0f}-{r.runtime_max_ms:.0f})",
+    headers = ["Dataset", "Stitcher", "Status", "Images used", "Runtime ms (min-max)", "Size", "Coverage %",
+               "Sharpness (Lap. var)"]
+    table = [[r.dataset, r.stitcher, r.status, f"{r.frames_used}/{r.frames_total}",
+              f"{r.runtime_ms:.0f} ({r.runtime_min_ms:.0f}-{r.runtime_max_ms:.0f})",
               f"{r.width}x{r.height}", fmt(r.coverage_pct, 1), fmt(r.sharpness, 1)] for r in rows]
     align_headers = ["Dataset", "OpenCV mode", "Alignment", "Inliers", "RMSE px", "Region % of custom",
                      "Mean abs diff", "SSIM"]
@@ -1397,6 +1429,9 @@ def stitcher_summary(rows: Sequence[StitcherRow], dataset_names: Sequence[str], 
             "multiband) and `cv2.Stitcher_create(cv2.Stitcher_SCANS)` (affine model, arguably fairer for the drone video). "
             f"`cv2.createStitcher` is the OpenCV 3 name; it was removed in OpenCV 4 and does not exist in the pinned "
             f"{cv2.__version__}.",
+            "- **Images used**: OpenCV keeps only the largest group of images whose pairwise match confidence exceeds "
+            "`panoConfidenceThresh` (default 1.0), so it can silently drop frames with weak overlap. Check this column "
+            "before comparing runtime, coverage or SSIM across stitchers.",
             "- Every stitcher receives identical inputs: the same downscaled images, or the same video keyframes "
             "(selected with the pipeline's own settings).",
             f"- **Timing caveat**: OpenCV registers at about {registration} MP of resolution (`registrationResol`, default "
@@ -1995,6 +2030,50 @@ def per_pair_median(rows: Sequence[MatchingRow], **selectors) -> List[MatchingRo
     return [r for r in rows if all(getattr(r, key) == value for key, value in selectors.items())]
 
 
+def flann_tradeoff_chart(flann: Sequence[MatchingRow], out_dir: str) -> None:
+    configs = (("BF", "#444444"), ("FLANN-50", "#0072B2"), ("FLANN-150", "#D55E00"))
+    fig, axes = plt.subplots(len(MATCHING_DETECTORS), 2, figsize=(11, 4.2 * len(MATCHING_DETECTORS)), squeeze=False)
+    for (ax_time, ax_correct), detector in zip(axes, MATCHING_DETECTORS):
+        pairs = sorted({r.pair for r in flann if r.detector == detector})
+
+        def natural(pair, config):  # The detector's own keypoint count: "default", or the largest budget if it never exceeds it
+            for variant in ("default", str(FLANN_BUDGETS[-1])):
+                found = per_pair_median(flann, detector=detector, pair=pair, config=config, variant=variant)
+                if found:
+                    return found[0]
+
+        labels = [f"{p.replace('dataset', 'data_').replace('_img', chr(10) + 'img')}\n{natural(p, 'BF').descriptors / 1000:.1f}k desc."
+                  for p in pairs]
+        width = 0.26
+        for i, (config, colour) in enumerate(configs):
+            chosen = [natural(p, config) for p in pairs]
+            xs = [x + (i - 1) * width for x in range(len(pairs))]
+            times = [r.time_ms for r in chosen]
+            ax_time.bar(xs, times, width, color=colour, label=config,
+                        yerr=[[r.time_ms - r.time_min_ms for r in chosen], [r.time_max_ms - r.time_ms for r in chosen]],
+                        error_kw={"elinewidth": 1, "capsize": 2})
+            for x, r in zip(xs, chosen):
+                ax_time.annotate(f"{r.time_ms:.1f}" if r.time_ms < 10 else f"{r.time_ms:.0f}", (x, r.time_max_ms),
+                                 xytext=(0, 3), textcoords="offset points", ha="center", fontsize=7)
+            if config != "BF":
+                relative = [r.correct / natural(p, "BF").correct * 100.0 for p, r in zip(pairs, chosen)]
+                ax_correct.plot(xs, relative, "o", color=colour, label=config)
+                for x, v in zip(xs, relative):
+                    ax_correct.annotate(f"{v:.1f}%", (x, v), xytext=(0, 6), textcoords="offset points", ha="center", fontsize=7)
+        ax_time.set_yscale("log")
+        ax_time.set_ylim(top=ax_time.get_ylim()[1] * 1.6)
+        ax_time.set_ylabel("match time (ms, log scale; whiskers = min-max)")
+        ax_time.set_title(f"{detector}: matching time at the natural keypoint count", fontsize=10)
+        ax_correct.axhline(100, color=configs[0][1], label="BF (100%)")
+        ax_correct.set_ylabel("correct matches (% of brute force)")
+        ax_correct.set_title(f"{detector}: correct matches relative to brute force", fontsize=10)
+        ax_correct.set_ylim(top=ax_correct.get_ylim()[1] + 1)
+        for ax in (ax_time, ax_correct):
+            ax.set_xticks(range(len(pairs)), labels, fontsize=8)
+            ax.legend(fontsize=8)
+    save_figure(fig, os.path.join(out_dir, "flann_tradeoff.png"))
+
+
 def matching_charts(rows: Sequence[MatchingRow], out_dir: str) -> None:
     flann = [r for r in rows if r.benchmark == "flann"]
     fig, axes = plt.subplots(1, len(MATCHING_DETECTORS), figsize=(4.6 * len(MATCHING_DETECTORS), 4), squeeze=False)
@@ -2014,6 +2093,7 @@ def matching_charts(rows: Sequence[MatchingRow], out_dir: str) -> None:
         ax.set_title(detector, fontsize=10)
         ax.legend(fontsize=8)
     save_figure(fig, os.path.join(out_dir, "flann_vs_bf.png"))
+    flann_tradeoff_chart(flann, out_dir)
 
     ratio = [r for r in rows if r.benchmark == "ratio"]
     fig, axes = plt.subplots(1, 3, figsize=(14, 4))
@@ -2127,6 +2207,11 @@ def matching_summary(rows: Sequence[MatchingRow], out_dir: str, runs: int, demo_
             "- Tables show the median over the pairs; the CSV has every pair.",
         ])),
         ("1. Brute force vs FLANN", markdown_table(flann_headers, flann_table) + "\n\n" + image("flann_vs_bf.png")
+         + "\n\n" + image("flann_tradeoff.png")
+         + "\n\nThe second chart shows the trade-off for each pair at the detector's natural keypoint count (the pipeline "
+           "setting): matching time on the left, and correct matches as a percentage of brute force on the right. Brute "
+           "force costs time only on the larger pairs, because its cost grows with the square of the keypoint count; "
+           "below about 10k descriptors per image it is faster than FLANN."
          + "\n\nFLANN is approximate and run-to-run variable. It uses a KD-tree for SIFT and an LSH index for ORB and AKAZE. "
            "`default` is the detector's natural keypoint count (the pipeline setting); `3000` is capped to the strongest 3000."),
         ("2. Ratio-test sweep", markdown_table(ratio_headers, ratio_table) + "\n\n" + image("ratio_sweep.png")

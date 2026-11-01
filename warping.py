@@ -193,7 +193,8 @@ def blend_distance_feather(
 def blend_multiband_pyramid(
     warped_imgs: List[np.ndarray],
     warped_masks: List[np.ndarray],
-    num_levels: int = 4
+    num_levels: int = 4,
+    hard_masks: bool = False
 ) -> np.ndarray:
     """
     Method 3: Multi-Band Laplacian Pyramid Blending with Voronoi / Distance Partition Masks.
@@ -207,7 +208,7 @@ def blend_multiband_pyramid(
     """
     original_height, original_width = warped_imgs[0].shape[:2]
     padded_imgs, padded_masks = pad_for_pyramid(warped_imgs, warped_masks, num_levels)
-    weight_maps = compute_partition_weights(padded_masks)
+    weight_maps = compute_partition_weights(padded_masks, hard_masks=hard_masks)
 
     # Sum, across all images, of (each image's frequency bands x its weight at that band's resolution)
     blended_pyramid = None
@@ -254,14 +255,23 @@ def pad_for_pyramid(
 
 # One weight map per image, valued by distance from that image's edge, scaled so the weights sum to 1.0
 # at every pixel covered by at least one image.
-def compute_partition_weights(masks: List[np.ndarray]) -> List[np.ndarray]:
+#
+# With hard_masks every pixel instead belongs entirely to the image whose edge is furthest away there (a Voronoi-style
+# partition), so each frequency band only mixes images across the blur of its own pyramid level. The default (soft)
+# weights average the images across the whole overlap, which behaves like feathering in the fine bands.
+def compute_partition_weights(masks: List[np.ndarray], hard_masks: bool = False) -> List[np.ndarray]:
     edge_distances = []
     for mask in masks:
         distance = cv2.distanceTransform(mask, cv2.DIST_L2, 5).astype(np.float32)
         edge_distances.append(distance + 1e-6 * (mask > 0).astype(np.float32))  # Tiny bias so edge pixels still count
 
-    total_distance = np.sum(np.stack(edge_distances, axis=0), axis=0)
+    distance_stack = np.stack(edge_distances, axis=0)
+    total_distance = np.sum(distance_stack, axis=0)
     is_covered = total_distance > 0
+
+    if hard_masks:
+        owner = np.argmax(distance_stack, axis=0)
+        return [((owner == idx) & is_covered).astype(np.float32) for idx in range(len(masks))]
 
     weight_maps = []
     for distance in edge_distances:
