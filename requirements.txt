@@ -1,0 +1,8 @@
+# Tested with Python 3.12
+#
+# NOTE: Install only ONE OpenCV wheel. Having both opencv-python and
+# opencv-python-headless installed causes conflicting cv2 imports.
+# The code only writes images (no cv2.imshow), so headless is sufficient.
+opencv-python-headless==4.12.0.88
+numpy==2.2.6
+matplotlib

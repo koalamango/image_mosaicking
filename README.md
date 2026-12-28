@@ -4,7 +4,7 @@ A Python/OpenCV project that builds panoramas from overlapping images and an aer
 
 ## Requirements
 
-- Python 3.12 (the version noted in `requirements.txt`)
+- Python 3.12
 - pip
 
 ## Setup
